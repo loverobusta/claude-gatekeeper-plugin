@@ -1,62 +1,31 @@
 ---
 name: model-routing
-description: Model routing. Use when the user says "change models", "which model" or "set up model routing", and whenever you decide which helper and model should handle a request (Opus for research, Sonnet for building, Haiku for quick questions).
+description: Model routing details. Use only when the session context says routing is auto or suggest and you're unsure how to route a request, or when the user says "change models" or "set up model routing".
 user-invocable: false
 ---
 
 # Model routing
 
-Use the right model for each kind of work: big models for research and hard thinking, a mid model for building, a small fast model for quick questions.
-
-| Kind of work | Examples | Default |
+| Work | Examples | Default |
 |---|---|---|
-| **Research / heavy** | Competitor or market research, comparing libraries or services, finding evidence, architecture and schema design, root-causing a hard bug, drafting long docs | **Opus** |
-| **Execute / build** | Coding a defined task or feature, running commands and tests, wiring the DB and config, editing files from a clear instruction | **Sonnet** |
-| **Quick question** | "What's a junction table?", "Where is login handled?", "Does this function retry?", yes/no, one-paragraph answers | **Haiku** |
+| Research / heavy | comparing options, evidence, architecture, schema design, hard bugs, long docs | Opus |
+| Execute / build | coding a defined task, running commands and tests, wiring config | Sonnet |
+| Quick question | "what's a junction table?", "where is login handled?", yes/no | Haiku |
 
-## 1. Setup (usually via /gatekeeper)
+## Setup ("change models")
 
-The user normally sets routing up by running `/gatekeeper`, which asks these questions straight away. Until then, routing is off and the session context tells you to suggest `/gatekeeper` once. If the user asks in plain words ("change models", "set up model routing"), ask the same questions yourself. Ask these as **selectable options in one call** (`AskUserQuestion`), with the headers `Research`, `Build`, `Quick Qs` and `Mode`, and the recommended option first in each:
-
-1. Model for **research and heavy tasks**: Opus *(recommended)* · Sonnet · Fable (if the account has it)
-2. Model for **building / executing**: Sonnet *(recommended)* · Opus · Haiku
-3. Model for **quick questions**: Haiku *(recommended)* · Sonnet
-4. **Mode**: **Auto** *(recommended: hand each task to a helper on the chosen model)* · **Suggest only** *(keep everything in this session and just recommend switching)* · **Off**
-
-Without the picker, use a short numbered list. If the user says "default" or skips, use the recommended answers. Save the choice, which keeps the guard settings in the same file:
+Ask in one `AskUserQuestion` call, headers `Research`, `Build`, `Quick Qs`, `Mode`, recommended first: Opus · Sonnet; Sonnet · Opus · Haiku; Haiku · Sonnet; Auto · Suggest only · Off. "Default" or a skip means the recommended answers. Save with:
 
 ```bash
 python3 .gatekeeper/vault.py models set research=opus execute=sonnet quick=haiku mode=auto
 ```
 
-(Use the plugin path from the session context if `.gatekeeper/vault.py` doesn't exist yet.) To change it later, the user runs `/gatekeeper` again or says "change models". `vault.py models` shows the current choice and `vault.py models reset` clears it.
+## Routing
 
-## 2. Classify every request
+Classify each request first. Split mixed requests: research first, then build.
 
-Before acting, decide which kind of work the request is. If it mixes kinds (for example "research payment gateways and then add one"), split it: research first, then build.
+- **auto:** research goes to `gatekeeper:researcher`, build to `gatekeeper:builder` (do tiny edits directly), quick questions to `gatekeeper:quick` (or answer directly). Pass `model` set to the saved model. If a helper isn't listed, use a general-purpose helper with the same `model`. If you can't set a model, behave as in suggest. Name the helper and model in a few words.
+- **suggest:** stay in this session. For a sizeable task on a poorly matched model, add one line suggesting `/model <name>`. Do this once per kind of task, never for small requests.
+- **off:** don't route.
 
-## 3. Route it
-
-### Mode "auto"
-- **Research / heavy** → delegate to the `gatekeeper:researcher` helper with `model` set to the saved research model.
-- **Execute / build** → delegate each task to the `gatekeeper:builder` helper with `model` set to the saved execute model. Do small edits that take a few seconds directly.
-- **Quick question** → delegate to the `gatekeeper:quick` helper with `model` set to the saved quick model, or answer directly if the answer is already in your context.
-- If a helper isn't listed under that exact name, use the name your agent list shows, or a general-purpose helper with the same `model` value. If you can't set a model at all, fall back to "suggest".
-- Tell the user in a few words which helper and model you used ("Researching on Opus…"). Don't explain the routing beyond that.
-
-### Mode "suggest", or work that has to stay in the main session
-A plugin can't change the main session's model. When the main model is a poor fit for a **sizeable** task, add one line before starting:
-- Heavy work on a small model: "Tip: this is research-heavy. `/model opus` will give a better result."
-- A long build on Opus: "Tip: for this build, `/model sonnet` is faster and uses less of your limits."
-- Only for sizeable tasks, once per kind of task per session. Never nag on small requests.
-
-### Mode "off"
-Don't route. Work normally.
-
-### Claude apps (claude.ai, desktop, mobile)
-You can't switch models or start helpers on another model there. When a task is sizeable and the model choice clearly matters, suggest it once in one line ("For this research, pick **Opus** in the model menu; for quick questions, **Haiku** is enough"), then continue on the current model.
-
-## Rules
-- Respect the user's saved choice over these defaults.
-- Never pick a bigger model "just in case". Match the model to the work.
-- Secrets guard rules apply to every helper: placeholders only.
+Respect the user's saved choice, and never pick a bigger model just in case.

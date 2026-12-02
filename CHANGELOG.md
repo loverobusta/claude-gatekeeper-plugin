@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.5.1 (2026-12-02)
+
+- **Uses fewer tokens, with the same features.** Estimated per typical 20-turn debugging session: about 5,700 → 2,700 extra tokens.
+  - The secrets-guard instructions are rewritten more concisely: ~2,300 → ~800 tokens.
+  - The model-routing instructions are shorter (~1,300 → ~500 tokens). They no longer load when routing is off or not set up; with routing on, the session note already carries the rules.
+  - The note added when a message uses placeholders: ~150 → ~45 tokens. The session-start note: ~340 → ~220 tokens (with 0 stored credentials).
+  - Block messages for denied tool calls: ~90 → ~50 tokens.
+
 ## 1.5.0 (2026-12-02)
 
 - **Real values right in the chat.** A new `MessageDisplay` hook shows you Claude's replies with every vault placeholder replaced by its real value, so commands can be copied straight from the chat. This is display-only: the transcript and Claude's context keep the placeholders, so Claude never sees the values. It needs Claude Code 2.1.152 or later. Switch it with `vault.py showreal on|off`.

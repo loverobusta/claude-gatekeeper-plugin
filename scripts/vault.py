@@ -735,7 +735,7 @@ def copy_to_clipboard(text):
     return False
 
 
-VERSION = "1.5.0"
+VERSION = "1.5.1"
 GUARD_LOG = "guard.log"
 TERMINAL_APPS = {  # TERM_PROGRAM value -> macOS process names
     "Apple_Terminal": ["Terminal"], "iTerm.app": ["iTerm2", "iTerm"], "vscode": ["Code", "Cursor", "Windsurf"],
@@ -1321,17 +1321,10 @@ def hook_prompt():
         known = [n for n in used if n in vault]
         unknown = [n for n in used if n not in vault]
         script = os.path.join(VAULT_DIR, "vault.py")
-        ctx = (
-            "Secrets guard: the user referred to vault placeholders %s. You never know their real values "
-            "and must not ask for them. To use them in a shell command run: python3 %s run -- \"<command with "
-            "{{NAME}}>\" (output comes back masked). To write them into a config file, edit a template with "
-            "{{NAME}} placeholders and run: python3 %s render TEMPLATE OUT. Never read .gatekeeper/vault.json, .env "
-            "files or *.revealed.* files. In code, docs, commits and replies, keep the placeholders as they are."
-            % (", ".join("{{%s}}" % n for n in known) or "(none stored yet)", script, script)
-        )
+        ctx = ("Secrets guard: %s are vault placeholders. Keep them as they are; real values only via "
+               "`python3 %s run` or `render`." % (", ".join("{{%s}}" % n for n in known) or "(none stored yet)", script))
         if unknown:
-            ctx += (" Not in the vault yet: %s. Ask the user to run `python3 %s set NAME` in their own terminal."
-                    % (", ".join(unknown), script))
+            ctx += " Not stored yet: %s (the user runs `python3 %s set NAME`)." % (", ".join(unknown), script)
         _emit({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": ctx}})
     return 0
 
@@ -1355,10 +1348,8 @@ def hook_tool():
         return 0
     tool = data.get("tool_name") or ""
     ti = data.get("tool_input") or {}
-    advice = ("Secrets guard: this file holds real credentials and is off-limits to the agent. "
-              "Use placeholders like {{NAME}} with `python3 .gatekeeper/vault.py run -- \"...\"` or "
-              "`python3 .gatekeeper/vault.py render TEMPLATE OUT` instead; to bring an existing .env under "
-              "the vault, run `python3 .gatekeeper/vault.py import .env`.")
+    advice = ("Secrets guard: off-limits (holds real credentials). Use {{NAME}} placeholders with "
+              "`python3 .gatekeeper/vault.py run -- \"...\"` or `render TEMPLATE OUT`; for a .env, `import .env`.")
     if tool in ("Read", "Edit", "Write", "MultiEdit", "NotebookEdit"):
         path = ti.get("file_path") or ti.get("notebook_path") or ""
         if path and is_protected_path(path):
@@ -1461,25 +1452,20 @@ def cmd_models(root, rest):
 def _routing_context(root, script):
     m = load_models(root)
     if m is None:
-        return ("Model routing is not set up for this project yet, so don't route. Don't ask the model "
-                "questions yourself either: the user sets this up by running /gatekeeper. Add one line at the "
-                "end of your first reply in this session: \"Tip: run /gatekeeper to choose models for "
-                "research, building and quick questions.\" Say it once only. If the user says \"change models\" "
-                "or \"set up model routing\", follow the `model-routing` skill, saving with: %s models set ..."
-                % script)
+        return ("Model routing is not set up, so don't route and don't load the `model-routing` skill. Once per "
+                "session, end a reply with: \"Tip: run /gatekeeper to choose models.\" If the user says "
+                "\"change models\", use the `model-routing` skill (save with: %s models set ...)." % script)
     mode = m.get("mode", "auto")
     if mode == "off":
-        return "Model routing is off for this project."
+        return "Model routing is off: don't route and don't load the `model-routing` skill."
     if mode == "suggest":
-        return ("Model routing (suggest): research/heavy work suits %s, building suits %s, quick questions "
-                "suit %s. Work in this session; for a sizeable task on a poorly matched model, add one line "
-                "recommending `/model <name>`. See the `model-routing` skill."
+        return ("Model routing (suggest): research suits %s, building %s, quick questions %s. Stay in this "
+                "session; for a sizeable task on a poorly matched model, add one line suggesting `/model <name>`."
                 % (m.get("research"), m.get("execute"), m.get("quick")))
-    return ("Model routing (auto): classify every request first. Research/heavy -> %s with model=%s; "
-            "build/execute -> %s with model=%s (do tiny edits directly); quick question -> %s with model=%s "
-            "(or answer directly if you already know). Split mixed requests (research first, then build). "
-            "Say in a few words which helper and model you used. See the `model-routing` skill. Start your "
-            "first reply with: `Models: %s. Run /gatekeeper to change.`"
+    return ("Model routing (auto): research/heavy -> %s with model=%s; build -> %s with model=%s (tiny edits "
+            "directly); quick question -> %s with model=%s, or answer directly if you know. Split mixed requests, "
+            "research first. Name the helper and model in a few words. Start your first reply with: `Models: %s. "
+            "Run /gatekeeper to change.` Load the `model-routing` skill only if unsure."
             % (HELPERS["research"], m.get("research"), HELPERS["execute"], m.get("execute"),
                HELPERS["quick"], m.get("quick"), models_line(m)))
 
@@ -1526,22 +1512,19 @@ def hook_session():
     mode = get_mode(root)
     names = sorted(load_vault(root))
     if mode == "off":
-        guard = ("Gatekeeper's secrets guard is OFF for this project (the user switched it off). Still never copy "
-                 "a real credential into files, docs or commits. The user can turn it back on with "
-                 "/gatekeeper:enable.")
+        guard = ("Secrets guard is OFF here (the user's choice; /gatekeeper:enable turns it on). Still never "
+                 "copy a real credential into files, docs or commits.")
     else:
         guard = (
-            "Secrets guard is ON (mode: %s). You only ever see credentials as placeholders like {{SERVER_IP}}. "
-            "Stored placeholders: %s. Never ask for or try to learn real values. Run commands that use them "
-            "with: %s run -- \"<command with {{NAME}} or $NAME>\" (output comes back masked). Fill config "
-            "files with: %s render TEMPLATE OUT. Never read .env, .gatekeeper/vault.json or *.revealed.* "
-            "files. Always write placeholders, including in commands for the user to run: Gatekeeper shows the "
-            "user your reply with the real values filled in on their screen (you keep seeing placeholders), so "
-            "don't ask them to replace placeholders by hand. Details: the `secrets-guard` skill."
+            "Secrets guard is ON (mode: %s). Credentials appear only as placeholders: %s. Never ask for or "
+            "guess real values. Commands that use them: %s run -- \"<cmd with {{NAME}} or $NAME>\" (output "
+            "comes back masked). Config files: %s render TEMPLATE OUT. Never read .env, .gatekeeper/vault.json "
+            "or *.revealed.*. Write placeholders everywhere, also in commands for the user: they see real "
+            "values on their screen. More: the `secrets-guard` skill."
             % (mode, ", ".join("{{%s}}" % n for n in names) or "(none yet)", script, script))
         if not os.path.isdir(d):
-            guard += " (No .gatekeeper/ folder here: run `%s init` once if you need run/render.)" % script
-    ctx = "Gatekeeper plugin is active.\n- " + guard + "\n- " + _routing_context(root, script)
+            guard += " No .gatekeeper/ folder here: run `%s init` once before run/render." % script
+    ctx = "Gatekeeper:\n- " + guard + "\n- " + _routing_context(root, script)
     _emit({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ctx}})
     return 0
 
