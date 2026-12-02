@@ -249,6 +249,18 @@ class GatekeeperTest(unittest.TestCase):
         with open(log, "a") as f:
             f.write(json.dumps({"event": "autosend_sent", "app": "Claude"}) + "\n")
         self.assertIsNone(v.last_autosend_problem(self.proj))
+    # ------------------------------------------------------- 1.4.2 no infra hosts under public domains
+    def test_infra_hosts_under_public_domains_are_caught(self):
+        msg = ("Host: db-prod-01.internal.example.net\nHost2: redis-cache.prod.example.net\n"
+               "see api.example.net and https://docs.github.com/en and db.internal.github.io")
+        r = self.hook("hook-prompt", {"prompt": msg})
+        with open(os.path.join(self.proj, ".gatekeeper", "vault.json")) as f:
+            vals = set(json.load(f).values())
+        for v in ("db-prod-01.internal.example.net", "redis-cache.prod.example.net", "api.example.net",
+                  "db.internal.github.io"):
+            self.assertIn(v, vals)
+        self.assertNotIn("docs.github.com", vals)
+        self.assertEqual(r["decision"], "block")
 
 
 if __name__ == "__main__":

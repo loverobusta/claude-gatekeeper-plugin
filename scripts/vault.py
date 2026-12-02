@@ -420,9 +420,21 @@ PUBLIC_DOMAINS = {
 }
 
 
+EXACT_ONLY_PUBLIC = {"example.com", "example.org", "example.net"}
+
+
 def is_public_domain(host):
+    """Well-known public site? A subdomain counts only if it doesn't look like a server or database
+    (db-prod-01.internal.example.net is NOT public), and example.com/org/net count only exactly."""
     h = _host_of(host)
-    return any(h == d or h.endswith("." + d) for d in PUBLIC_DOMAINS)
+    for d in PUBLIC_DOMAINS:
+        if h == d:
+            return True
+        if h.endswith("." + d):
+            if d in EXACT_ONLY_PUBLIC:
+                return False
+            return classify_host(h) is None
+    return False
 
 
 def domain_like(host, strong=False):
@@ -720,7 +732,7 @@ def copy_to_clipboard(text):
     return False
 
 
-VERSION = "1.4.1"
+VERSION = "1.4.2"
 GUARD_LOG = "guard.log"
 TERMINAL_APPS = {  # TERM_PROGRAM value -> macOS process names
     "Apple_Terminal": ["Terminal"], "iTerm.app": ["iTerm2", "iTerm"], "vscode": ["Code", "Cursor", "Windsurf"],

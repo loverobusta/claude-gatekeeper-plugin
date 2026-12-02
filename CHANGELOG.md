@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.4.2 (2026-12-02)
+
+- **Fix:** server and database hosts under a well-known public domain were let through, for example `db-prod-01.internal.example.net`. A subdomain now counts as public only if it doesn't look like infrastructure, and `example.com/.org/.net` count as public only by themselves, not their subdomains.
+
 ## 1.4.1 (2026-12-02)
 
 - **Auto-send now works in the Claude desktop app.** It clears the message box with Cmd+A and Delete (Ctrl+U only works in terminals), then pastes and presses Enter. It also waits a little longer for the pop-up to close.
