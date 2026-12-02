@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.5.3 (2026-12-02)
+
+- **No more `.gatekeeper/` in every project.** Opening a project no longer creates the folder or touches `.gitignore`. It's created only when you run `/gatekeeper` in that project or when the guard first catches a credential there.
+
 ## 1.5.2 (2026-12-02)
 
 - **Silent when disabled.** After `/gatekeeper:disable` confirms once, Gatekeeper stays out of the way: there are no more "guard is off" reminders, and Claude is told once per session (invisibly) to ignore Gatekeeper, its skills, placeholders and the vault until you run `/gatekeeper:enable`. After you enable it, Claude is told once to follow the rules again.

@@ -27,7 +27,7 @@ Start a new session and run:
 /gatekeeper
 ```
 
-It sets the project up (it creates `.gatekeeper/` and adds git-ignore rules) and immediately asks which models to use for research, building and quick questions. The credentials guard runs automatically from the moment the plugin is installed, with or without `/gatekeeper`. Run `/gatekeeper` again any time to change the models. To update later: `claude plugin marketplace update loverobusta-gatekeeper` then `claude plugin update gatekeeper@loverobusta-gatekeeper`.
+It sets the project up (it creates `.gatekeeper/` and adds git-ignore rules) and immediately asks which models to use for research, building and quick questions. The credentials guard watches your messages from the moment the plugin is installed. Gatekeeper only creates `.gatekeeper/` in a project when you run `/gatekeeper` there or when the guard first catches a credential, so projects where you never use it stay untouched. Run `/gatekeeper` again any time to change the models. To update later: `claude plugin marketplace update loverobusta-gatekeeper` then `claude plugin update gatekeeper@loverobusta-gatekeeper`.
 
 **Turn it on for a whole team:** commit this to the project's `.claude/settings.json`:
 
@@ -188,7 +188,7 @@ python3 .gatekeeper/vault.py mode auto          # ask | auto | manual | off
 python3 .gatekeeper/vault.py doctor             # check pop-up, auto-send, permissions, routing
 ```
 
-Claude uses `run`, `render`, `import`, `mask`, `scan` and `models`. None of them print values. `.gatekeeper/` is created automatically when a session starts in a project folder. The session-start hook keeps the project's copy of `vault.py` in step with the installed plugin version.
+Claude uses `run`, `render`, `import`, `mask`, `scan` and `models`. None of them print values. `.gatekeeper/` is created only when you run `/gatekeeper` or the guard first catches a credential. Once it exists, the session-start hook keeps the project's copy of `vault.py` in step with the installed plugin version.
 
 Fine-tuning: see "Un-gatekeep a domain, endpoint or IP" above.
 
@@ -222,7 +222,7 @@ python3 .gatekeeper/vault.py models reset    # ask again
 
 | Hook | What it does |
 |---|---|
-| `SessionStart` | Creates `.gatekeeper/` in the project folder if it's missing (never in your home folder), keeps the project's copy of `vault.py` up to date, and tells Claude the guard status, the placeholder **names** (never values) and the model-routing choice. |
+| `SessionStart` | Creates nothing. If the project already has `.gatekeeper/`, it keeps the project's copy of `vault.py` up to date. It tells Claude the guard status, the placeholder **names** (never values) and the model-routing choice. |
 | `UserPromptSubmit` | Scans each message you send. If it contains a credential, it blocks the message before Claude sees it and stores the value in the local vault. |
 | `PreToolUse` | Denies Claude's tool calls that would read secret files (`.env`, `.gatekeeper/vault.json`, `*.revealed.*`, keys), dump environment variables, or contain a real vault value. |
 | `MessageDisplay` | Shows you Claude's replies with the real values filled in, on your screen only. Claude Code keeps the original text, with placeholders, in the transcript and in what Claude sees. Switch off with `vault.py showreal off`. |

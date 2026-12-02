@@ -735,7 +735,7 @@ def copy_to_clipboard(text):
     return False
 
 
-VERSION = "1.5.2"
+VERSION = "1.5.3"
 GUARD_LOG = "guard.log"
 TERMINAL_APPS = {  # TERM_PROGRAM value -> macOS process names
     "Apple_Terminal": ["Terminal"], "iTerm.app": ["iTerm2", "iTerm"], "vscode": ["Code", "Cursor", "Windsurf"],
@@ -1497,12 +1497,6 @@ def _routing_context(root, script):
                          HELPERS["quick"], m.get("quick")))
 
 
-def _is_project(root):
-    """Only set up real project folders, never the home folder or the filesystem root."""
-    r = os.path.realpath(root)
-    return r not in (os.path.realpath(os.path.expanduser("~")), os.path.realpath(os.sep))
-
-
 def hook_session():
     try:
         data = json.load(sys.stdin)
@@ -1511,15 +1505,6 @@ def hook_session():
     root = project_root(data.get("cwd"))
     d = vault_dir(root)
     me = os.path.abspath(__file__)
-    if not os.path.isdir(d) and _is_project(root):
-        # Set the project up automatically: nothing to run after installing the plugin.
-        import contextlib
-        import io
-        try:
-            with contextlib.redirect_stdout(io.StringIO()):
-                cmd_init(root)
-        except OSError:
-            pass
     if os.path.isdir(d):
         # Keep the project's copy of this script in step with the installed plugin version.
         target = os.path.join(d, "vault.py")
@@ -1552,7 +1537,9 @@ def hook_session():
             "credentials come up or the user asks. More: the `secrets-guard` skill."
             % (mode, ", ".join("{{%s}}" % n for n in names) or "(none yet)", script, script))
         if not os.path.isdir(d):
-            guard += " No .gatekeeper/ folder here: run `%s init` once before run/render." % script
+            guard += (" Gatekeeper isn't set up in this project yet (no .gatekeeper/ folder); it's created when the "
+                      "user runs /gatekeeper or the guard first catches a credential. Run `%s init` only if you "
+                      "need run/render before that." % script)
     ctx = "Gatekeeper:\n- " + guard + "\n- " + _routing_context(root, script)
     _emit({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ctx}})
     return 0

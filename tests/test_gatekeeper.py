@@ -97,11 +97,9 @@ class GatekeeperTest(unittest.TestCase):
         self.assertIn("not set up", ctx)
         self.assertIn("don't route", ctx)
         self.assertIn("Work silently", ctx)
-        # set up automatically, no init command needed
-        self.assertTrue(os.path.exists(os.path.join(self.proj, ".gatekeeper", "vault.py")))
-        self.assertTrue(os.path.exists(os.path.join(self.proj, ".gatekeeper", "config.json")))
-        with open(os.path.join(self.proj, ".gitignore")) as f:
-            self.assertIn(".gatekeeper/vault.json", f.read())
+        # opening a project creates nothing
+        self.assertFalse(os.path.exists(os.path.join(self.proj, ".gatekeeper")))
+        self.assertFalse(os.path.exists(os.path.join(self.proj, ".gitignore")))
         self.hook("hook-prompt", {"prompt": "ip 78.23.42.3"})
         self.run_vault(["models", "set", "mode=auto"])
         ctx = self.hook("hook-session", {"source": "startup"})["hookSpecificOutput"]["additionalContext"]
