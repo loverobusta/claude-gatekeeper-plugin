@@ -463,7 +463,7 @@ def copy_to_clipboard(text):
     return False
 
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 GUARD_LOG = "guard.log"
 TERMINAL_APPS = {  # TERM_PROGRAM value -> macOS process names
     "Apple_Terminal": ["Terminal"], "iTerm.app": ["iTerm2", "iTerm"], "vscode": ["Code", "Cursor", "Windsurf"],
@@ -955,11 +955,12 @@ def cmd_models(root, rest):
 def _routing_context(root, script):
     m = load_models(root)
     if m is None:
-        return ("Model routing is not set up for this project yet. Before the first sizeable task (not for a "
-                "quick question), ask the four model questions from the `model-routing` skill in ONE "
+        return ("Model routing is not set up for this project yet. In your FIRST reply in this session, before "
+                "doing anything else, ask the four model questions from the `model-routing` skill in ONE "
                 "AskUserQuestion call (headers: Research, Build, Quick Qs, Mode; recommended first: Opus, "
                 "Sonnet, Haiku, Auto), then save them with: %s models set research=... execute=... quick=... "
-                "mode=...  If the user says default or skips, save the defaults." % script)
+                "mode=...  and carry on with the user's request. If the user says default or skips, save the "
+                "defaults. Ask only once per project." % script)
     mode = m.get("mode", "auto")
     if mode == "off":
         return "Model routing is off for this project."
@@ -977,6 +978,12 @@ def _routing_context(root, script):
                HELPERS["quick"], m.get("quick"), models_line(m)))
 
 
+def _is_project(root):
+    """Only set up real project folders, never the home folder or the filesystem root."""
+    r = os.path.realpath(root)
+    return r not in (os.path.realpath(os.path.expanduser("~")), os.path.realpath(os.sep))
+
+
 def hook_session():
     try:
         data = json.load(sys.stdin)
@@ -985,6 +992,15 @@ def hook_session():
     root = project_root(data.get("cwd"))
     d = vault_dir(root)
     me = os.path.abspath(__file__)
+    if not os.path.isdir(d) and _is_project(root):
+        # Set the project up automatically: nothing to run after installing the plugin.
+        import contextlib
+        import io
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                cmd_init(root)
+        except OSError:
+            pass
     if os.path.isdir(d):
         # Keep the project's copy of this script in step with the installed plugin version.
         target = os.path.join(d, "vault.py")
@@ -1015,7 +1031,7 @@ def hook_session():
             "files. Details: the `secrets-guard` skill."
             % (mode, ", ".join("{{%s}}" % n for n in names) or "(none yet)", script, script))
         if not os.path.isdir(d):
-            guard += " First time in this project: run `%s init` before using run/render." % script
+            guard += " (No .gatekeeper/ folder here: run `%s init` once if you need run/render.)" % script
     ctx = "Gatekeeper plugin is active.\n- " + guard + "\n- " + _routing_context(root, script)
     _emit({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ctx}})
     return 0

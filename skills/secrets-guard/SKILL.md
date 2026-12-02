@@ -1,6 +1,7 @@
 ---
 name: secrets-guard
 description: Secrets guard rules. Use whenever the task touches servers, IP addresses, SSH, database endpoints or connection strings, domains, .env files, passwords, tokens or API keys, whenever you see {{PLACEHOLDER}} names, or whenever a Gatekeeper hook blocks a message or denies a tool call. Explains how to work with placeholders through .gatekeeper/vault.py without ever seeing real values.
+user-invocable: false
 ---
 
 # Secrets guard
@@ -35,7 +36,7 @@ Goal: you work with **placeholders only** (`{{SERVER_IP}}`, `{{DB_HOST}}`, `{{DA
 
 ## First-time setup in a project
 
-If `.gatekeeper/vault.py` doesn't exist, run the `init` command shown in the session context (it points at the plugin's copy of `vault.py`). That creates `.gatekeeper/` (with `vault.py`, `config.json`, `guard-allow.txt`, `guard-watch.txt` and an empty vault) and adds the git-ignore rules. Then tell the user:
+The plugin sets up `.gatekeeper/` automatically when a session starts in a project folder. If `.gatekeeper/vault.py` still doesn't exist, run the `init` command shown in the session context (it points at the plugin's copy of `vault.py`). That creates `.gatekeeper/` (with `vault.py`, `config.json`, `guard-allow.txt`, `guard-watch.txt` and an empty vault) and adds the git-ignore rules. Then tell the user:
 
 > Secrets are kept in `.gatekeeper/vault.json` on your computer and never shown to me. To add one, run `python3 .gatekeeper/vault.py set NAME` in your terminal and refer to it as `{{NAME}}` in chat.
 

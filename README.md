@@ -21,7 +21,7 @@ Or inside a Claude Code session:
 /plugin install gatekeeper@loverobusta-gatekeeper
 ```
 
-Start a new session. To update later: `claude plugin marketplace update loverobusta-gatekeeper` then `claude plugin update gatekeeper@loverobusta-gatekeeper`.
+Start a new session. That's all: there are no commands to run. In each project the plugin sets itself up when the session starts (it creates `.gatekeeper/` and adds git-ignore rules), blocks credentials in your messages, and Claude asks the model-routing questions once at the start. To update later: `claude plugin marketplace update loverobusta-gatekeeper` then `claude plugin update gatekeeper@loverobusta-gatekeeper`.
 
 **Turn it on for a whole team:** commit this to the project's `.claude/settings.json`:
 
@@ -103,13 +103,13 @@ python3 .gatekeeper/vault.py mode auto          # ask | auto | manual | off
 python3 .gatekeeper/vault.py doctor             # check pop-up, auto-send, permissions, routing
 ```
 
-Claude uses `run`, `render`, `import`, `mask`, `scan` and `models`. None of them print values. `.gatekeeper/` is created the first time a credential is caught, or by `init`. The session-start hook keeps the project's copy of `vault.py` in step with the installed plugin version.
+Claude uses `run`, `render`, `import`, `mask`, `scan` and `models`. None of them print values. `.gatekeeper/` is created automatically when a session starts in a project folder. The session-start hook keeps the project's copy of `vault.py` in step with the installed plugin version.
 
 Fine-tuning: values that should never count as secrets go in `.gatekeeper/guard-allow.txt`, your own private domains in `.gatekeeper/guard-watch.txt`.
 
 ## Model routing
 
-The first time a sizeable task comes up in a project, Claude asks four quick questions (selectable options) and saves the answers in `.gatekeeper/config.json`. Every later session starts with one line showing the choice.
+In the first session in a project, Claude asks four quick questions (selectable options) at the start of its first reply, saves the answers in `.gatekeeper/config.json`, and carries on with your request. Every later session starts with one line showing the choice.
 
 | Kind of work | Examples | Default |
 |---|---|---|
@@ -120,7 +120,6 @@ The first time a sizeable task comes up in a project, Claude asks four quick que
 - **Auto mode** (default): each task goes to a helper on your chosen model: `gatekeeper:researcher`, `gatekeeper:builder` or `gatekeeper:quick`. Your main session doesn't need to switch.
 - **Suggest mode**: everything stays in your session, and Claude suggests `/model opus` or `/model sonnet` when a big task doesn't fit the current model.
 - **Off**: no routing.
-- **Shortcuts**: `/gatekeeper:ask <question>` answers fast on Haiku; `/gatekeeper:research <topic>` does deep research on Opus and returns sources.
 
 Say "change models" to choose again, or set it directly:
 
@@ -150,10 +149,8 @@ PRD Writer 1.6.0 still contains its own copy of the guard (in `.prd/`). Don't en
 .claude-plugin/marketplace.json   marketplace "loverobusta-gatekeeper"
 hooks/hooks.json                  SessionStart, UserPromptSubmit, PreToolUse
 scripts/vault.py                  vault, guard hooks, run/render/reveal, model-routing config
-skills/secrets-guard/SKILL.md     rules Claude follows with placeholders
-skills/model-routing/SKILL.md     ask once, classify, route
-skills/ask/SKILL.md               /gatekeeper:ask (Haiku)
-skills/research/SKILL.md          /gatekeeper:research (Opus, separate helper)
+skills/secrets-guard/SKILL.md     rules Claude follows with placeholders (not a slash command)
+skills/model-routing/SKILL.md     ask once, classify, route (not a slash command)
 agents/researcher.md              Opus helper
 agents/builder.md                 Sonnet helper
 agents/quick.md                   Haiku helper

@@ -1,6 +1,7 @@
 ---
 name: model-routing
-description: Model routing. Use when the session context says model routing isn't set up yet and a sizeable task arrives, when the user says "change models", "which model" or /gatekeeper:model-routing, and whenever you decide which helper and model should handle a request (Opus for research, Sonnet for building, Haiku for quick questions).
+description: Model routing. Use at the start of a session when the session context says model routing isn't set up yet, when the user says "change models" or "which model", and whenever you decide which helper and model should handle a request (Opus for research, Sonnet for building, Haiku for quick questions).
+user-invocable: false
 ---
 
 # Model routing
@@ -15,7 +16,7 @@ Use the right model for each kind of work: big models for research and hard thin
 
 ## 1. Ask once per project
 
-The session context says whether routing is set up. If it isn't, ask before the first **sizeable** task (answer a quick question first if that's what came in). Ask these as **selectable options in one call** (`AskUserQuestion`), with the headers `Research`, `Build`, `Quick Qs` and `Mode`, and the recommended option first in each:
+The session context says whether routing is set up. If it isn't, ask **at the start of your first reply** in the session, before doing anything else, then carry on with the user's request. Ask these as **selectable options in one call** (`AskUserQuestion`), with the headers `Research`, `Build`, `Quick Qs` and `Mode`, and the recommended option first in each:
 
 1. Model for **research and heavy tasks**: Opus *(recommended)* · Sonnet · Fable (if the account has it)
 2. Model for **building / executing**: Sonnet *(recommended)* · Opus · Haiku
@@ -51,10 +52,6 @@ A plugin can't change the main session's model. When the main model is a poor fi
 
 ### Mode "off"
 Don't route. Work normally.
-
-### Shortcuts the user can type
-- `/gatekeeper:ask <question>` runs on Haiku: a fast answer about the code or docs. Mention it the first time the user asks a quick side question.
-- `/gatekeeper:research <topic>` runs on Opus in a separate helper and returns findings with sources.
 
 ### Claude apps (claude.ai, desktop, mobile)
 You can't switch models or start helpers on another model there. When a task is sizeable and the model choice clearly matters, suggest it once in one line ("For this research, pick **Opus** in the model menu; for quick questions, **Haiku** is enough"), then continue on the current model.

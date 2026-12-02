@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.0 (2026-12-02)
+
+- **Works with no commands.** Install the plugin and that's it: the session-start hook sets up `.gatekeeper/` in each project automatically (never in your home folder), the guard blocks credentials, and Claude asks the model-routing questions at the start of its first reply in a new project.
+- Removed the `/gatekeeper:ask` and `/gatekeeper:research` commands. The routing helpers (`researcher`, `builder`, `quick`) still do that work automatically.
+- The `secrets-guard` and `model-routing` skills no longer appear in the slash-command menu; Claude uses them on its own.
+
 ## 1.0.0 (2026-12-02)
 
 - First release. The secrets guard and model routing are extracted from PRD Writer 1.6.0 into a standalone plugin that works in any project.

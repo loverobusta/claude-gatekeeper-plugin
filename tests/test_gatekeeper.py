@@ -96,13 +96,25 @@ class GatekeeperTest(unittest.TestCase):
         ctx = r["hookSpecificOutput"]["additionalContext"]
         self.assertIn("Secrets guard is ON", ctx)
         self.assertIn("not set up", ctx)
-        self.assertIn("init", ctx)
+        self.assertIn("FIRST reply", ctx)
+        # set up automatically, no init command needed
+        self.assertTrue(os.path.exists(os.path.join(self.proj, ".gatekeeper", "vault.py")))
+        self.assertTrue(os.path.exists(os.path.join(self.proj, ".gatekeeper", "config.json")))
+        with open(os.path.join(self.proj, ".gitignore")) as f:
+            self.assertIn(".gatekeeper/vault.json", f.read())
         self.hook("hook-prompt", {"prompt": "ip 78.23.42.3"})
         self.run_vault(["models", "set", "mode=auto"])
         ctx = self.hook("hook-session", {"source": "startup"})["hookSpecificOutput"]["additionalContext"]
         self.assertIn("gatekeeper:researcher with model=opus", ctx)
         self.assertIn("{{SERVER_IP}}", ctx)
         self.assertNotIn("78.23.42.3", ctx)
+
+    def test_session_never_sets_up_home_folder(self):
+        env = dict(self.env)
+        env["HOME"] = self.proj
+        r = self.hook("hook-session", {"source": "startup"}, env=env)
+        self.assertFalse(os.path.exists(os.path.join(self.proj, ".gatekeeper")))
+        self.assertIn("init", r["hookSpecificOutput"]["additionalContext"])
 
     def test_session_refreshes_project_copy(self):
         self.run_vault(["init"])
