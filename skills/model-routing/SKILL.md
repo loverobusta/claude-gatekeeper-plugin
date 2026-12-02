@@ -24,7 +24,7 @@ python3 .gatekeeper/vault.py models set research=opus execute=sonnet quick=haiku
 
 Classify each request first. Split mixed requests: research first, then build.
 
-- **auto:** research goes to `gatekeeper:researcher`, build to `gatekeeper:builder` (do tiny edits directly), quick questions to `gatekeeper:quick` (or answer directly). Pass `model` set to the saved model. If a helper isn't listed, use a general-purpose helper with the same `model`. If you can't set a model, behave as in suggest. Name the helper and model in a few words.
+- **auto:** research goes to `gatekeeper:researcher`, build to `gatekeeper:builder` (do tiny edits directly), quick questions to `gatekeeper:quick` (or answer directly). Pass `model` set to the saved model. If a helper isn't listed, use a general-purpose helper with the same `model`. If you can't set a model, behave as in suggest. Don't announce the routing.
 - **suggest:** stay in this session. For a sizeable task on a poorly matched model, add one line suggesting `/model <name>`. Do this once per kind of task, never for small requests.
 - **off:** don't route.
 

@@ -45,8 +45,7 @@ class GatekeeperTest(unittest.TestCase):
         self.assertEqual(r["decision"], "block")
         self.assertIn("{{DB_PASSWORD}}", r["reason"])
         self.run_vault(["mode", "off"])
-        r = self.hook("hook-prompt", {"prompt": "DB_PASSWORD=hunter22x please fix login"})
-        self.assertIn("OFF", r["systemMessage"])
+        self.assertIsNone(self.hook("hook-prompt", {"prompt": "DB_PASSWORD=hunter22x please fix login"}))
 
     def test_placeholders_pass_with_context(self):
         self.hook("hook-prompt", {"prompt": "ip 78.23.42.3"})
@@ -96,7 +95,8 @@ class GatekeeperTest(unittest.TestCase):
         ctx = r["hookSpecificOutput"]["additionalContext"]
         self.assertIn("Secrets guard is ON", ctx)
         self.assertIn("not set up", ctx)
-        self.assertIn("run /gatekeeper", ctx)
+        self.assertIn("don't route", ctx)
+        self.assertIn("Work silently", ctx)
         # set up automatically, no init command needed
         self.assertTrue(os.path.exists(os.path.join(self.proj, ".gatekeeper", "vault.py")))
         self.assertTrue(os.path.exists(os.path.join(self.proj, ".gatekeeper", "config.json")))
@@ -163,9 +163,14 @@ class GatekeeperTest(unittest.TestCase):
         self.run_vault(["mode", "manual"])
         self.run_vault(["disable"])
         self.assertIsNone(self.hook("hook-tool", {"tool_name": "Bash", "tool_input": {"command": "cat .env"}}))
-        r = self.hook("hook-prompt", {"prompt": "server 78.23.42.3"})
-        self.assertIn("OFF", r["systemMessage"])
+        r = self.hook("hook-prompt", {"prompt": "server 78.23.42.3", "session_id": "s1"})
+        self.assertNotIn("systemMessage", r)  # nothing shown to the user while disabled
+        self.assertIn("disabled", r["hookSpecificOutput"]["additionalContext"])
+        self.assertIsNone(self.hook("hook-prompt", {"prompt": "server 78.23.42.3", "session_id": "s1"}))
         rc, out, _ = self.run_vault(["enable"])
+        r = self.hook("hook-prompt", {"prompt": "add a footer", "session_id": "s1"})
+        self.assertIn("on again", r["hookSpecificOutput"]["additionalContext"])
+        self.assertIsNone(self.hook("hook-prompt", {"prompt": "add a header", "session_id": "s1"}))
         self.assertIn("mode: manual", out)
         r = self.hook("hook-tool", {"tool_name": "Bash", "tool_input": {"command": "cat .env"}})
         self.assertEqual(r["hookSpecificOutput"]["permissionDecision"], "deny")

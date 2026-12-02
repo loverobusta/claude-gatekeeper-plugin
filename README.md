@@ -167,7 +167,8 @@ To always gatekeep your own private domains, even inside URLs or when `domains` 
 Run these in Claude Code at any time:
 
 ```
-/gatekeeper:disable     ← guard off: messages, secret files and commands are no longer checked
+/gatekeeper:disable     ← guard off: messages, secret files and commands are no longer checked;
+                           after this one confirmation, Gatekeeper stays completely silent
 /gatekeeper:enable      ← guard back on, with the mode you had before
 ```
 
@@ -193,7 +194,7 @@ Fine-tuning: see "Un-gatekeep a domain, endpoint or IP" above.
 
 ## Model routing
 
-Run `/gatekeeper` and Claude asks four quick questions (selectable options) straight away, then saves the answers in `.gatekeeper/config.json`. Every later session starts with one line showing the choice. Until you run it, routing is off and Claude reminds you once per session.
+Run `/gatekeeper` and Claude asks four quick questions (selectable options) straight away, then saves the answers in `.gatekeeper/config.json`. Routing then works silently in the background. Until you run it, routing is off.
 
 | Kind of work | Examples | Default |
 |---|---|---|

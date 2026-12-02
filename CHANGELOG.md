@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.5.2 (2026-12-02)
+
+- **Silent when disabled.** After `/gatekeeper:disable` confirms once, Gatekeeper stays out of the way: there are no more "guard is off" reminders, and Claude is told once per session (invisibly) to ignore Gatekeeper, its skills, placeholders and the vault until you run `/gatekeeper:enable`. After you enable it, Claude is told once to follow the rules again.
+- **Quiet when enabled.** No `Models: …` line at the start of a session, no `/gatekeeper` tip, and Claude doesn't mention Gatekeeper, the guard or the routing unless credentials come up or you ask. Blocking, placeholders and on-screen real values work as before.
+
 ## 1.5.1 (2026-12-02)
 
 - **Uses fewer tokens, with the same features.** Estimated per typical 20-turn debugging session: about 5,700 → 2,700 extra tokens.

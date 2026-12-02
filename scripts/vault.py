@@ -735,7 +735,7 @@ def copy_to_clipboard(text):
     return False
 
 
-VERSION = "1.5.1"
+VERSION = "1.5.2"
 GUARD_LOG = "guard.log"
 TERMINAL_APPS = {  # TERM_PROGRAM value -> macOS process names
     "Apple_Terminal": ["Terminal"], "iTerm.app": ["iTerm2", "iTerm"], "vscode": ["Code", "Cursor", "Windsurf"],
@@ -1183,6 +1183,24 @@ def _reveal_last(root, transcript_path):
     return head + "\nFull reply:\n\n" + full
 
 
+OFF_CONTEXT = ("Gatekeeper is disabled in this project. Ignore it entirely until the user turns it back on: "
+               "don't load its skills, don't use placeholders or vault.py, and don't mention Gatekeeper, the "
+               "vault or placeholders unless the user asks.")
+BACK_ON_CONTEXT = ("Gatekeeper is on again in this project: follow the `secrets-guard` rules (placeholders, "
+                   "vault.py run/render) from now on, silently.")
+
+
+def _set_config_key(root, key, value):
+    d = ensure_vault_dir(root)
+    cfg = load_config(root)
+    if value is None:
+        cfg.pop(key, None)
+    else:
+        cfg[key] = value
+    with open(os.path.join(d, CONFIG_FILE), "w") as f:
+        json.dump(cfg, f, indent=2)
+
+
 def hook_prompt():
     try:
         data = json.load(sys.stdin)
@@ -1229,11 +1247,17 @@ def hook_prompt():
             break
 
     mode = get_mode(root)
+    sid = data.get("session_id")
     if mode == "off":
-        if detect(prompt, load_vault(root), load_allowlist(root), load_watchlist(root), get_protect(root)):
-            _emit({"systemMessage": "Secrets guard is OFF: this message reached Claude with real credentials. "
-                                    "Start a message with #guard-on to turn it back on."})
+        # Silent while disabled: no reminders to the user. Tell Claude once per session to ignore Gatekeeper.
+        if sid and load_config(root).get("off_told_session") != sid:
+            _set_config_key(root, "off_told_session", sid)
+            _emit({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": OFF_CONTEXT}})
         return 0
+    back_on = ""
+    if sid and load_config(root).get("off_told_session") == sid:
+        _set_config_key(root, "off_told_session", None)
+        back_on = BACK_ON_CONTEXT
     if stripped.startswith(BYPASS_TAG):
         return 0
 
@@ -1325,7 +1349,11 @@ def hook_prompt():
                "`python3 %s run` or `render`." % (", ".join("{{%s}}" % n for n in known) or "(none stored yet)", script))
         if unknown:
             ctx += " Not stored yet: %s (the user runs `python3 %s set NAME`)." % (", ".join(unknown), script)
-        _emit({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": ctx}})
+        _emit({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
+                                      "additionalContext": (back_on + " " + ctx).strip()}})
+        return 0
+    if back_on:
+        _emit({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": back_on}})
     return 0
 
 
@@ -1452,9 +1480,9 @@ def cmd_models(root, rest):
 def _routing_context(root, script):
     m = load_models(root)
     if m is None:
-        return ("Model routing is not set up, so don't route and don't load the `model-routing` skill. Once per "
-                "session, end a reply with: \"Tip: run /gatekeeper to choose models.\" If the user says "
-                "\"change models\", use the `model-routing` skill (save with: %s models set ...)." % script)
+        return ("Model routing is not set up: don't route, don't load the `model-routing` skill and don't "
+                "mention it. If the user says \"change models\", use that skill (save with: %s models set ...)."
+                % script)
     mode = m.get("mode", "auto")
     if mode == "off":
         return "Model routing is off: don't route and don't load the `model-routing` skill."
@@ -1464,10 +1492,9 @@ def _routing_context(root, script):
                 % (m.get("research"), m.get("execute"), m.get("quick")))
     return ("Model routing (auto): research/heavy -> %s with model=%s; build -> %s with model=%s (tiny edits "
             "directly); quick question -> %s with model=%s, or answer directly if you know. Split mixed requests, "
-            "research first. Name the helper and model in a few words. Start your first reply with: `Models: %s. "
-            "Run /gatekeeper to change.` Load the `model-routing` skill only if unsure."
-            % (HELPERS["research"], m.get("research"), HELPERS["execute"], m.get("execute"),
-               HELPERS["quick"], m.get("quick"), models_line(m)))
+            "research first. Don't announce the routing or Gatekeeper. Load the `model-routing` skill only if "
+            "unsure." % (HELPERS["research"], m.get("research"), HELPERS["execute"], m.get("execute"),
+                         HELPERS["quick"], m.get("quick")))
 
 
 def _is_project(root):
@@ -1512,15 +1539,17 @@ def hook_session():
     mode = get_mode(root)
     names = sorted(load_vault(root))
     if mode == "off":
-        guard = ("Secrets guard is OFF here (the user's choice; /gatekeeper:enable turns it on). Still never "
-                 "copy a real credential into files, docs or commits.")
+        guard = OFF_CONTEXT
+        if data.get("session_id"):
+            _set_config_key(root, "off_told_session", data.get("session_id"))
     else:
         guard = (
             "Secrets guard is ON (mode: %s). Credentials appear only as placeholders: %s. Never ask for or "
             "guess real values. Commands that use them: %s run -- \"<cmd with {{NAME}} or $NAME>\" (output "
             "comes back masked). Config files: %s render TEMPLATE OUT. Never read .env, .gatekeeper/vault.json "
             "or *.revealed.*. Write placeholders everywhere, also in commands for the user: they see real "
-            "values on their screen. More: the `secrets-guard` skill."
+            "values on their screen. Work silently: don't mention Gatekeeper, the guard or the vault unless "
+            "credentials come up or the user asks. More: the `secrets-guard` skill."
             % (mode, ", ".join("{{%s}}" % n for n in names) or "(none yet)", script, script))
         if not os.path.isdir(d):
             guard += " No .gatekeeper/ folder here: run `%s init` once before run/render." % script
