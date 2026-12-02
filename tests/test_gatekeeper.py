@@ -125,6 +125,57 @@ class GatekeeperTest(unittest.TestCase):
         with open(copy) as f, open(VAULT) as g:
             self.assertEqual(f.read(), g.read())
 
+    # ------------------------------------------------------- 1.3.0 coverage
+    def test_gatekeeps_ips_rds_endpoints_domains(self):
+        msg = ("prod 78.23.42.3, private 10.0.1.25, rds grazy.c9xyz.ap-south-1.rds.amazonaws.com, "
+               "api https://api.grazy.in/v1/orders and site grazy.in")
+        r = self.hook("hook-prompt", {"prompt": msg})
+        self.assertEqual(r["decision"], "block")
+        with open(os.path.join(self.proj, ".gatekeeper", "vault.json")) as f:
+            vals = set(json.load(f).values())
+        for v in ("78.23.42.3", "10.0.1.25", "grazy.c9xyz.ap-south-1.rds.amazonaws.com", "api.grazy.in", "grazy.in"):
+            self.assertIn(v, vals)
+        self.assertIn("#guard-allow", r["reason"])
+
+    def test_public_and_code_not_gatekept(self):
+        self.assertIsNone(self.hook("hook-prompt", {"prompt": "see https://github.com/x and nextjs.org, edit "
+                                                              "README.md and req.body on localhost:3000"}))
+
+    def test_guard_allow_tag_and_unallow(self):
+        r = self.hook("hook-prompt", {"prompt": "#guard-allow grazy.in 10.0.0.0/8"})
+        self.assertEqual(r["decision"], "block")
+        self.assertIn("let these through", r["reason"])
+        self.assertIsNone(self.hook("hook-prompt", {"prompt": "call https://api.grazy.in/v1 from 10.0.1.25"}))
+        self.hook("hook-prompt", {"prompt": "#guard-unallow grazy.in"})
+        r = self.hook("hook-prompt", {"prompt": "call https://api.grazy.in/v1"})
+        self.assertEqual(r["decision"], "block")
+
+    def test_protect_category_off(self):
+        self.hook("hook-prompt", {"prompt": "#guard-protect domains off"})
+        self.assertIsNone(self.hook("hook-prompt", {"prompt": "our site is grazy.in"}))
+        r = self.hook("hook-prompt", {"prompt": "server 78.23.42.3"})
+        self.assertEqual(r["decision"], "block")
+        rc, out, _ = self.run_vault(["protect"])
+        self.assertIn("domains", out)
+
+    def test_disable_enable_restores_mode(self):
+        self.run_vault(["init"])
+        self.run_vault(["mode", "manual"])
+        self.run_vault(["disable"])
+        self.assertIsNone(self.hook("hook-tool", {"tool_name": "Bash", "tool_input": {"command": "cat .env"}}))
+        r = self.hook("hook-prompt", {"prompt": "server 78.23.42.3"})
+        self.assertIn("OFF", r["systemMessage"])
+        rc, out, _ = self.run_vault(["enable"])
+        self.assertIn("mode: manual", out)
+        r = self.hook("hook-tool", {"tool_name": "Bash", "tool_input": {"command": "cat .env"}})
+        self.assertEqual(r["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_disable_tag(self):
+        r = self.hook("hook-prompt", {"prompt": "#guard-disable"})
+        self.assertIn("OFF", r["reason"])
+        r = self.hook("hook-prompt", {"prompt": "#guard-enable"})
+        self.assertIn("ON", r["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

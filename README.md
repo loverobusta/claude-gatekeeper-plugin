@@ -79,7 +79,10 @@ Without a pop-up (Windows, SSH, or no desktop), the message is blocked and the r
 |---|---|
 | `#guard-off` | Send this one message with real values |
 | `#guard-off-project` | Guard off for this project (testing) |
-| `#guard-on` | Guard on, asks each time (default) |
+| `#guard-on` / `#guard-enable` | Guard on, asks each time (default) |
+| `#guard-disable` | Same as `/gatekeeper:disable` |
+| `#guard-allow VALUE` / `#guard-unallow VALUE` | Let a domain, URL, IP or IP range through, or guard it again |
+| `#guard-protect CATEGORY on/off` | Switch a whole category (`domains`, `private_ips`…) |
 | `#guard-auto` / `#guard-manual` | Guard on, always auto / always manual |
 
 Or run `python3 .gatekeeper/vault.py mode ask|auto|manual|off`.
@@ -93,7 +96,71 @@ Or run `python3 .gatekeeper/vault.py mode ask|auto|manual|off`.
 - **To see a file with real values**, run `python3 .gatekeeper/vault.py reveal FILE` yourself. It writes `FILE.revealed.<ext>`, which is git-ignored and blocked from Claude.
 - **Claude can't read secret files**: `.env`, `.gatekeeper/vault.json`, `*.revealed.*`, keys and `.pem` files are blocked by a hook. `.env.example` and `.env.template` stay readable.
 
-What it detects: public IPv4 addresses, connection strings with passwords, managed database hosts (AWS RDS, Azure, MongoDB Atlas, Supabase, Neon, PlanetScale, Upstash and others), server and database hostnames (`db.yourcompany.com`, `api.prod.yourcompany.com`, anything on a database port such as `:5432`, any domain in `.gatekeeper/guard-watch.txt`, and any address after words like "rds endpoint", "db host" or "server"), `KEY=value` lines with secret-like names, API tokens (OpenAI, Anthropic, AWS, GitHub, GitLab, Slack, Google, Stripe, JWTs), private keys, and any value already in your vault.
+### What gets gatekept
+
+Everything below is on by default, separately for each project:
+
+| Category | What it catches | Becomes |
+|---|---|---|
+| `ips` | Public IP addresses: `78.23.42.3` | `{{SERVER_IP}}` |
+| `private_ips` | Private IPs: `10.0.1.25`, `172.16.x.x`, `192.168.x.x` | `{{PRIVATE_IP}}` |
+| `rds` | RDS and other database endpoints: `x.c9.ap-south-1.rds.amazonaws.com`, `cluster0.xyz.mongodb.net`, Azure, Supabase, Neon, PlanetScale, Upstash and others, `db.yourcompany.com`, anything on a database port (`:5432`) | `{{RDS_ENDPOINT}}` / `{{DB_HOST}}` |
+| `endpoints` | The host in any URL (`https://api.yourapp.in/v1/orders` → `https://{{ENDPOINT}}/v1/orders`; the path stays visible for debugging), SSH targets (`root@prod.yourapp.in`) | `{{ENDPOINT}}` / `{{SERVER_HOST}}` |
+| `domains` | Any other domain name: `yourcompany.com`, `staging.yourapp.in` | `{{DOMAIN}}` |
+| `secrets` | Passwords, `KEY=value` secrets, connection strings with passwords, API tokens (OpenAI, Anthropic, AWS, GitHub, GitLab, Slack, Google, Stripe, JWTs), private keys | `{{DB_PASSWORD}}`, `{{OPENAI_API_KEY}}`… |
+
+These are never gatekept: `localhost` and `127.0.0.1`, file names like `README.md` or `vault.py`, code like `req.body`, email addresses, and well-known public sites (github.com, npmjs.com, google.com, nextjs.org, stackoverflow.com and similar). Anything already stored in your vault is always caught.
+
+### Un-gatekeep a domain, endpoint or IP
+
+If something isn't secret, let it through for this project. Start a message in Claude Code with:
+
+```
+#guard-allow api.public-service.com
+```
+
+The message is used up by the tag, so it isn't sent to Claude. When the guard blocks a message, it also prints the exact `#guard-allow …` line to use. You can list several values at once:
+
+| What you allow | What it lets through |
+|---|---|
+| `yourcompany.com` | that domain **and all its subdomains** (`api.yourcompany.com`, `staging.yourcompany.com`) |
+| `*.staging.yourapp.in` | the same, written as a wildcard |
+| `https://api.public-service.com/v1` | the host of the URL (`api.public-service.com`) |
+| `203.0.113.10` | that one IP |
+| `10.0.0.0/8` | a whole IP range (CIDR) |
+
+To guard it again, send `#guard-unallow yourcompany.com`. You can also do the same from your terminal:
+
+```bash
+python3 .gatekeeper/vault.py allow yourcompany.com 10.0.0.0/8
+python3 .gatekeeper/vault.py unallow yourcompany.com
+python3 .gatekeeper/vault.py allow              # list what's allowed
+```
+
+The list lives in `.gatekeeper/guard-allow.txt`, one value per line, so you can edit it by hand or commit it for your team. If a value was already stored in the vault before you allowed it, command output keeps masking it until you run `python3 .gatekeeper/vault.py remove NAME`.
+
+**Stop gatekeeping a whole category**, for example all domains or private IPs:
+
+```
+#guard-protect domains off
+#guard-protect private_ips off
+#guard-protect                       ← shows what's on and off
+```
+
+Or from your terminal: `python3 .gatekeeper/vault.py protect domains off`. The categories are `ips`, `private_ips`, `rds`, `endpoints`, `domains`, `secrets` and `public_domains`. Turning `public_domains` **on** gatekeeps github.com and similar sites too.
+
+To always gatekeep your own private domains, even inside URLs or when `domains` is off, list them in `.gatekeeper/guard-watch.txt`.
+
+### Turn Gatekeeper off for a project
+
+Run these in Claude Code at any time:
+
+```
+/gatekeeper:disable     ← guard off: messages, secret files and commands are no longer checked
+/gatekeeper:enable      ← guard back on, with the mode you had before
+```
+
+The same works with tags (`#guard-disable` / `#guard-enable`) or from your terminal (`python3 .gatekeeper/vault.py disable` / `enable`). `python3 .gatekeeper/vault.py status` shows whether it's on, which categories are protected, and the allow list. Switching the guard off doesn't change model routing.
 
 ### Vault commands
 
@@ -111,7 +178,7 @@ python3 .gatekeeper/vault.py doctor             # check pop-up, auto-send, permi
 
 Claude uses `run`, `render`, `import`, `mask`, `scan` and `models`. None of them print values. `.gatekeeper/` is created automatically when a session starts in a project folder. The session-start hook keeps the project's copy of `vault.py` in step with the installed plugin version.
 
-Fine-tuning: values that should never count as secrets go in `.gatekeeper/guard-allow.txt`, your own private domains in `.gatekeeper/guard-watch.txt`.
+Fine-tuning: see "Un-gatekeep a domain, endpoint or IP" above.
 
 ## Model routing
 
@@ -156,6 +223,8 @@ PRD Writer 1.6.0 still contains its own copy of the guard (in `.prd/`). Don't en
 hooks/hooks.json                  SessionStart, UserPromptSubmit, PreToolUse
 scripts/vault.py                  vault, guard hooks, run/render/reveal, model-routing config
 skills/gatekeeper/SKILL.md        /gatekeeper: setup + model-routing questions
+skills/disable/SKILL.md           /gatekeeper:disable
+skills/enable/SKILL.md            /gatekeeper:enable
 skills/secrets-guard/SKILL.md     rules Claude follows with placeholders (not a slash command)
 skills/model-routing/SKILL.md     ask once, classify, route (not a slash command)
 agents/researcher.md              Opus helper

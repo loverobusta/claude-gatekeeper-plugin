@@ -59,6 +59,27 @@ If the user wants to switch the guard off "to test real API calls", tell them on
 
 If the guard is off and real values appear in the conversation, still follow rules 1 and 8: don't copy them into files, docs or commits.
 
+## What gets gatekept (per project, all on by default)
+
+| Category | Examples |
+|---|---|
+| `ips` | public IPs: `78.23.42.3` |
+| `private_ips` | `10.0.1.25`, `172.16.x.x`, `192.168.x.x` (localhost is never gatekept) |
+| `rds` | `x.rds.amazonaws.com`, `cluster0.xyz.mongodb.net`, `db.yourcompany.com`, anything on a DB port |
+| `endpoints` | the host in any URL (`https://{{ENDPOINT}}/v1/orders`), SSH targets (`root@{{SERVER_HOST}}`) |
+| `domains` | any other domain name: `yourcompany.com` |
+| `secrets` | passwords, tokens, API keys, private keys, `KEY=value` secrets, connection strings |
+| `public_domains` | off by default, so well-known public sites (github.com, npmjs.com, google.com…) aren't gatekept |
+
+The path in a URL stays visible (`https://{{ENDPOINT}}/v1/orders`), so you can still debug routes.
+
+## Letting something through, or turning the guard off (the user's choice, never yours)
+
+- The user un-gatekeeps a value by starting a message with `#guard-allow VALUE` (or runs `vault.py allow VALUE`). A domain also covers its subdomains, and IP ranges like `10.0.0.0/8` work. `#guard-unallow VALUE` reverses it.
+- The user switches a whole category with `#guard-protect domains off` (or `vault.py protect domains off`). `#guard-protect` alone shows the table.
+- The user switches the whole guard off or on with `/gatekeeper:disable` and `/gatekeeper:enable`.
+- If the user says in plain words that something isn't secret, tell them which tag to send. A plain-text message containing the value would itself be blocked, so the tag is the way to do it. Never run `allow`, `protect` or `disable` on your own initiative.
+
 ## Tuning
 
 - `.gatekeeper/guard-allow.txt` lists values that are never treated as secrets (one per line), such as a public demo IP.

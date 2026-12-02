@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.0 (2026-12-02)
+
+- **Gatekeeps more:** private IPs, every URL endpoint host (the path stays visible), SSH targets and any domain name, as well as public IPs, RDS and other database endpoints, and secrets. Well-known public sites (github.com, npmjs.com, google.com…), localhost, file names and code like `req.body` are left alone.
+- **Protect categories per project:** `ips`, `private_ips`, `rds`, `endpoints`, `domains`, `secrets`, `public_domains`. Switch them with `#guard-protect CATEGORY on|off` or `vault.py protect`.
+- **Un-gatekeep:** `#guard-allow VALUE` / `vault.py allow VALUE`. A domain covers its subdomains; `*.domain`, URLs, IPs and CIDR ranges (`10.0.0.0/8`) work too. `#guard-unallow` reverses it. Every block message prints the exact `#guard-allow …` line to use.
+- **`/gatekeeper:disable` and `/gatekeeper:enable`** (also `#guard-disable` / `#guard-enable` and `vault.py disable|enable|status`). Enable restores the mode you had before.
+
 ## 1.2.0 (2026-12-02)
 
 - **`/gatekeeper` command**: run it after installing. It sets up the project and immediately asks the four model-routing questions (research, build, quick, mode), then confirms the guard and the models in a few lines. Run it again to change the models.

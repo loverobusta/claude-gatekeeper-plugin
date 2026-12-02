@@ -29,6 +29,18 @@ Agent-safe commands (output never contains real values):
                                                with placeholders
   python3 .gatekeeper/vault.py scan FILE              report secrets found in FILE (names only)
 
+Switching the guard (agent-safe, also available as /gatekeeper:disable and /gatekeeper:enable):
+  python3 .gatekeeper/vault.py disable                turn Gatekeeper off for this project
+  python3 .gatekeeper/vault.py enable                 turn it back on (previous mode)
+  python3 .gatekeeper/vault.py status                 on/off, protected categories, allow list
+
+Un-gatekeeping (or send a message starting with #guard-allow VALUE):
+  python3 .gatekeeper/vault.py allow VALUE...         never gatekeep VALUE: a domain (covers its
+                                               subdomains), *.domain, URL, IP or CIDR range
+  python3 .gatekeeper/vault.py unallow VALUE...       gatekeep it again
+  python3 .gatekeeper/vault.py protect [CAT on|off]   switch a whole category: ips, private_ips,
+                                               rds, endpoints, domains, secrets, public_domains
+
 Model routing (saved in .gatekeeper/config.json):
   python3 .gatekeeper/vault.py models                 show the saved choice
   python3 .gatekeeper/vault.py models set research=opus execute=sonnet quick=haiku mode=auto
@@ -44,6 +56,7 @@ Hook entry points (used by the Claude Code plugin):
 """
 import fnmatch
 import getpass
+import ipaddress
 import json
 import os
 import re
@@ -154,6 +167,118 @@ def load_allowlist(root):
         return set()
 
 
+PROTECT_KEYS = ("ips", "private_ips", "rds", "endpoints", "domains", "secrets", "public_domains")
+DEFAULT_PROTECT = {"ips": True, "private_ips": True, "rds": True, "endpoints": True, "domains": True,
+                   "secrets": True, "public_domains": False}
+PROTECT_HELP = {
+    "ips": "public IP addresses (78.23.42.3)",
+    "private_ips": "private IP addresses (10.x, 172.16-31.x, 192.168.x)",
+    "rds": "RDS and other database endpoints (x.rds.amazonaws.com, db.yourcompany.com, *.mongodb.net)",
+    "endpoints": "hosts inside URLs and SSH targets (https://api.yourcompany.com/v1, root@server)",
+    "domains": "any other domain name (yourcompany.com, staging.yourapp.in)",
+    "secrets": "passwords, tokens, API keys, private keys, KEY=value secrets, connection strings",
+    "public_domains": "well-known public sites (github.com, npmjs.com, google.com, ...); off = let them through",
+}
+
+
+def get_protect(root):
+    p = dict(DEFAULT_PROTECT)
+    cfg = load_config(root).get("protect")
+    if isinstance(cfg, dict):
+        p.update({k: bool(v) for k, v in cfg.items() if k in DEFAULT_PROTECT})
+    return p
+
+
+def set_protect(root, key, on):
+    d = ensure_vault_dir(root)
+    cfg = load_config(root)
+    prot = cfg.get("protect") if isinstance(cfg.get("protect"), dict) else {}
+    prot[key] = bool(on)
+    cfg["protect"] = prot
+    with open(os.path.join(d, CONFIG_FILE), "w") as f:
+        json.dump(cfg, f, indent=2)
+
+
+def _host_of(value):
+    """'https://user@api.x.com:8443/v1?q' -> 'api.x.com'; '78.23.42.3:5432' -> '78.23.42.3'."""
+    v = value.strip().lower()
+    v = re.sub(r"^[a-z][a-z0-9+.-]*://", "", v)
+    v = v.split("@", 1)[-1] if "@" in v.split("/", 1)[0] else v
+    v = re.split(r"[/?#\s]", v, maxsplit=1)[0]
+    if v.count(":") == 1:
+        v = v.split(":", 1)[0]
+    return v.strip(".")
+
+
+def is_allowed(value, allow):
+    """True if VALUE is let through by guard-allow.txt.
+
+    Entries can be an exact value, a domain (also covers its subdomains: 'yourapp.in' lets
+    'api.yourapp.in' through), '*.domain', a URL (its host is used), an IP, or an IP range in
+    CIDR form ('10.0.0.0/8')."""
+    if not allow:
+        return False
+    if value in allow or value.lower() in allow:
+        return True
+    host = _host_of(value)
+    ip = None
+    if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", host or ""):
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            ip = None
+    for entry in allow:
+        e = entry.strip().lower()
+        if not e:
+            continue
+        if ip is not None and re.fullmatch(r"[\d.]+/\d{1,2}", e):
+            try:
+                if ip in ipaddress.ip_network(e, strict=False):
+                    return True
+            except ValueError:
+                pass
+            continue
+        eh = _host_of(e)
+        if eh.startswith("*."):
+            eh = eh[2:]
+        if host and eh and (host == eh or (ip is None and host.endswith("." + eh))):
+            return True
+    return False
+
+
+def add_allow(root, values):
+    d = ensure_vault_dir(root)
+    current = load_allowlist(root)
+    added = [v for v in values if v and v not in current]
+    if added:
+        with open(os.path.join(d, ALLOW_FILE), "a") as f:
+            for v in added:
+                f.write(v + "\n")
+    return added
+
+
+def remove_allow(root, values):
+    p = os.path.join(vault_dir(root), ALLOW_FILE)
+    try:
+        with open(p) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return []
+    drop = {v.strip().lower() for v in values}
+    kept = [l for l in lines if l.strip().lower() not in drop]
+    removed = [l for l in lines if l.strip().lower() in drop]
+    with open(p, "w") as f:
+        f.write("\n".join(kept) + ("\n" if kept else ""))
+    return removed
+
+
+def still_in_vault(root, values, allow=None):
+    """Vault entries whose value is now allowed (they stay masked in command output until removed)."""
+    vault = load_vault(root)
+    allow = set(allow if allow is not None else load_allowlist(root))
+    return sorted(n for n, v in vault.items() if is_allowed(v, allow))
+
+
 # ---------------------------------------------------------------- masking
 
 
@@ -246,6 +371,75 @@ CONTEXT_HOST = re.compile(
 )
 
 
+URL_HOST = re.compile(
+    r"(?i)\b(?:https?|wss?|ftps?|sftp|grpcs?|tcp|amqps?|mqtts?|nats|ldaps?)://(?:[^\s/@'\"<>]+@)?"
+    r"([a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+)(?::(\d{2,5}))?"
+)
+SSH_HOST = re.compile(
+    r"(?i)(?:\b(?:ssh|scp|sftp|rsync|mosh)\b[^\n]*?\b[\w.-]+@|"
+    r"\b(?:root|ubuntu|ec2-user|deploy|admin|centos|debian|azureuser|opc|bitnami|forge|www-data)@)"
+    r"([a-z0-9][a-z0-9.-]*\.[a-z]{2,24})\b"
+)
+COMMON_TLDS = {
+    "com", "net", "org", "in", "co", "io", "dev", "app", "ai", "xyz", "tech", "info", "biz", "me", "us", "uk",
+    "cloud", "site", "online", "store", "shop", "live", "pro", "gg", "tv", "cc", "eu", "de", "fr", "nl", "au",
+    "ca", "sg", "ae", "jp", "nz", "za", "br", "es", "it", "ch", "se", "no", "fi", "dk", "pl", "ru", "cn", "hk",
+    "tw", "kr", "id", "my", "ph", "vn", "th", "pk", "bd", "lk", "np", "asia", "global", "agency", "digital",
+    "solutions", "services", "systems", "network", "host", "hosting", "website", "space", "world", "today",
+    "company", "group", "team", "works", "link", "click", "club", "one", "top", "vip", "edu", "gov", "mil",
+    "int", "internal", "lan", "corp", "intra", "localdomain", "news", "media", "studio", "design", "software",
+    "codes", "run", "page", "email", "farm", "energy", "solar", "power", "tools", "zone", "center",
+}
+AMBIGUOUS_TLDS = {"io", "app", "dev", "ai", "me", "info", "run", "page", "link", "one", "top", "host", "id",
+                  "tv", "cc", "co", "pro", "zone", "tools", "power", "center", "media", "news", "email"}
+CODE_WORDS = {"this", "self", "req", "res", "app", "window", "document", "process", "os", "sys", "console",
+              "config", "module", "exports", "props", "state", "user", "data", "request", "response", "err",
+              "error", "e", "event", "ctx", "obj", "math", "json", "path", "file", "db", "client", "server",
+              "router", "model", "models", "schema", "item", "items", "result", "results", "args", "opts",
+              "options", "env", "settings", "logger", "log", "api", "http", "url", "node", "array", "string"}
+PUBLIC_DOMAINS = {
+    "github.com", "github.io", "githubusercontent.com", "gitlab.com", "bitbucket.org", "npmjs.com", "npmjs.org",
+    "yarnpkg.com", "pypi.org", "python.org", "nodejs.org", "google.com", "googleapis.com", "gstatic.com",
+    "stackoverflow.com", "stackexchange.com", "mozilla.org", "w3.org", "schema.org", "json-schema.org",
+    "wikipedia.org", "youtube.com", "anthropic.com", "claude.ai", "claude.com", "openai.com", "microsoft.com",
+    "apple.com", "docker.com", "docker.io", "vercel.com", "netlify.com", "cloudflare.com", "example.com",
+    "example.org", "example.net", "shields.io", "readthedocs.io", "readthedocs.org", "medium.com", "dev.to",
+    "react.dev", "reactjs.org", "nextjs.org", "vuejs.org", "angular.io", "svelte.dev", "tailwindcss.com",
+    "prisma.io", "expressjs.com", "socket.io", "jsdelivr.net", "unpkg.com", "apache.org", "debian.org",
+    "ubuntu.com", "letsencrypt.org", "asp.net", "digitalocean.com", "heroku.com", "render.com", "supabase.com",
+    "stripe.com", "twilio.com", "sentry.io", "x.com", "twitter.com", "linkedin.com", "facebook.com",
+    "instagram.com", "whatsapp.com", "aws.amazon.com", "amazon.com", "azure.com", "postgresql.org",
+    "mysql.com", "mongodb.com", "redis.io", "nginx.org", "nginx.com", "kubernetes.io", "golang.org", "go.dev",
+    "rust-lang.org", "php.net", "ruby-lang.org", "java.com", "oracle.com", "jetbrains.com", "figma.com",
+}
+
+
+def is_public_domain(host):
+    h = _host_of(host)
+    return any(h == d or h.endswith("." + d) for d in PUBLIC_DOMAINS)
+
+
+def domain_like(host, strong=False):
+    """Is HOST a real-looking domain name (not a file name or a code expression like req.body)?"""
+    h = host.lower().rstrip(".").split(":", 1)[0]
+    labels = h.split(".")
+    if len(labels) < 2 or not all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", l) for l in labels):
+        return False
+    tld = labels[-1]
+    if not tld.isalpha() or tld in FILE_EXTENSIONS and not strong:
+        return False
+    if strong:
+        return True
+    if tld not in COMMON_TLDS:
+        return False
+    if len(labels) == 2 and (tld in AMBIGUOUS_TLDS or labels[0] in CODE_WORDS):
+        return False
+    return True
+
+
+HOST_KINDS = ("SERVER_IP", "PRIVATE_IP", "DB_HOST", "RDS_ENDPOINT", "SERVER_HOST", "ENDPOINT", "DOMAIN")
+
+
 def load_watchlist(root):
     p = os.path.join(vault_dir(root), "guard-watch.txt")
     try:
@@ -300,15 +494,27 @@ def _is_plain_setting(v):
             or bool(re.fullmatch(r"\d{1,5}", v)))
 
 
-def detect(text, vault=None, allow=frozenset(), watch=()):
-    """Return a list of (suggested_name, value) for secrets found in text."""
+def detect(text, vault=None, allow=frozenset(), watch=(), protect=None):
+    """Return a list of (suggested_name, value) for secrets found in text.
+
+    PROTECT switches categories on/off (see DEFAULT_PROTECT); ALLOW is the guard-allow.txt set
+    (exact values, domains incl. subdomains, URLs, IPs, CIDR ranges); WATCH lists domains that are
+    always treated as secrets."""
+    p = dict(DEFAULT_PROTECT)
+    p.update(protect or {})
     found = []
     seen = set()
 
-    def add(name, value):
+    def watched(v):
+        h = _host_of(v)
+        return bool(watch) and any(w in h for w in watch)
+
+    def add(name, value, hostish=False):
         value = _clean_value(value)
         if (not value or value in seen or value.lower() in HARMLESS_VALUES
-                or value in allow or _is_placeholder(value)):
+                or _is_placeholder(value) or is_allowed(value, allow)):
+            return
+        if hostish and not p.get("public_domains") and is_public_domain(value) and not watched(value):
             return
         seen.add(value)
         found.append((name, value))
@@ -316,42 +522,80 @@ def detect(text, vault=None, allow=frozenset(), watch=()):
     for name, value in (vault or {}).items():
         if len(value) >= 4 and value in text:
             add(name, value)
-    for m in TOKENS[-1:][0][1].finditer(text):  # private keys first: they contain other matches
-        add("PRIVATE_KEY", m.group(0))
-    for m in CRED_URI.finditer(text):
-        uri = m.group(0)
-        scheme = uri.split("://", 1)[0].lower()
-        add("DATABASE_URL" if scheme.startswith(("postgres", "mysql", "mongodb", "redis", "mssql", "sqlserver", "amqp")) else "SECRET_URL", uri)
-    for rx in (KV_LINE, KV_INLINE):
-        for m in rx.finditer(text):
-            key, value = m.group(1), m.group(2)
-            if SECRET_KEY_NAMES.search(key):
-                add(key.upper(), value)
-    for name, rx in TOKENS[:-1]:
-        for m in rx.finditer(text):
-            add(name, m.group(0))
-    for m in DB_HOST.finditer(text):
-        add("DB_HOST", m.group(0))
+    if p["secrets"]:
+        for m in TOKENS[-1:][0][1].finditer(text):  # private keys first: they contain other matches
+            add("PRIVATE_KEY", m.group(0))
+        for m in CRED_URI.finditer(text):
+            uri = m.group(0)
+            scheme = uri.split("://", 1)[0].lower()
+            add("DATABASE_URL" if scheme.startswith(("postgres", "mysql", "mongodb", "redis", "mssql",
+                                                     "sqlserver", "amqp")) else "SECRET_URL", uri)
+        for rx in (KV_LINE, KV_INLINE):
+            for m in rx.finditer(text):
+                key, value = m.group(1), m.group(2)
+                if SECRET_KEY_NAMES.search(key):
+                    add(key.upper(), value, hostish=True)
+        for name, rx in TOKENS[:-1]:
+            for m in rx.finditer(text):
+                add(name, m.group(0))
+    if p["rds"]:
+        for m in DB_HOST.finditer(text):
+            v = m.group(0)
+            add("RDS_ENDPOINT" if ".rds.amazonaws.com" in v.lower() else "DB_HOST", v)
     for m in CONTEXT_HOST.finditer(text):
         host = m.group(1)
         last = host.rsplit(".", 1)[-1].lower()
         if (last.isalpha() and len(last) >= 2 and last not in FILE_EXTENSIONS
                 and not re.fullmatch(r"\d+(\.\d+)+", host)):
-            add("DB_HOST" if re.search(r"(?i)\b(db|database|rds|redis|mongo|mysql|postgres)", m.group(0))
-                else "SERVER_HOST", m.group(0)[m.start(1) - m.start():])
+            is_db = bool(re.search(r"(?i)\b(db|database|rds|redis|mongo|mysql|postgres)", m.group(0)))
+            if (p["rds"] if is_db else p["endpoints"]) or watched(host):
+                name = ("RDS_ENDPOINT" if ".rds.amazonaws.com" in host.lower() else "DB_HOST") if is_db else "SERVER_HOST"
+                add(name, m.group(0)[m.start(1) - m.start():], hostish=True)
+    for m in URL_HOST.finditer(text):
+        host, port = m.group(1), m.group(2)
+        if re.fullmatch(r"[\d.]+", host):
+            continue  # IPs are handled below
+        kind = classify_host(host, port)
+        value = host + (":" + port if port else "")
+        if kind == "DB_HOST" and p["rds"]:
+            add("RDS_ENDPOINT" if ".rds.amazonaws.com" in host.lower() else "DB_HOST", value, hostish=True)
+        elif p["endpoints"] or watched(host):
+            add("ENDPOINT", value, hostish=True)
+    for m in SSH_HOST.finditer(text):
+        if p["endpoints"] or watched(m.group(1)):
+            add("SERVER_HOST", m.group(1), hostish=True)
     for m in HOSTNAME.finditer(text):
         host, port = m.group(1), m.group(2)
         kind = classify_host(host, port)
-        if not kind and watch and any(w in host.lower() for w in watch):
-            kind = "SERVER_HOST"
-        if kind:
-            add(kind, m.group(0))
+        if watched(host):
+            add(kind or "SERVER_HOST", m.group(0), hostish=True)
+        elif kind == "DB_HOST":
+            if p["rds"]:
+                add("RDS_ENDPOINT" if ".rds.amazonaws.com" in host.lower() else "DB_HOST", m.group(0), hostish=True)
+        elif kind == "SERVER_HOST":
+            if p["endpoints"]:
+                add("SERVER_HOST", m.group(0), hostish=True)
+        elif p["domains"] and domain_like(host):
+            add("DOMAIN", m.group(0), hostish=True)
     for m in IPV4.finditer(text):
         ip = m.group(1)
-        if not PRIVATE_IP.match(ip):
+        if re.match(r"^(127\.|0\.|255\.|169\.254\.)", ip):
+            continue
+        if PRIVATE_IP.match(ip):
+            if p["private_ips"]:
+                add("PRIVATE_IP", ip)
+        elif p["ips"]:
             add("SERVER_IP", ip)
-    # Drop values already covered by a longer finding (an IP inside a URL, etc.).
-    return [(n, v) for n, v in found if not any(v != o and v in o for _, o in found)]
+    # Drop values that only ever appear inside a longer finding (an IP inside a URL, etc.).
+    keep = []
+    for n, v in found:
+        rest = text
+        for _, o in sorted(found, key=lambda f: -len(f[1])):
+            if o != v and v in o:
+                rest = rest.replace(o, " ")
+        if v in rest or v not in text:
+            keep.append((n, v))
+    return keep
 
 
 def store_findings(root, findings):
@@ -414,6 +658,8 @@ def _emit(obj):
 MODES = ("ask", "auto", "manual", "off")
 TAG_MODES = {
     "#guard-off-project": "off",
+    "#guard-disable": "off",
+    "#guard-enable": "on",
     "#guard-on": "ask",
     "#guard-ask": "ask",
     "#guard-auto": "auto",
@@ -430,8 +676,13 @@ def get_mode(root):
 
 
 def set_mode(root, mode):
+    """Set the guard mode. "on" restores the mode used before the guard was switched off."""
     d = ensure_vault_dir(root)
     cfg = load_config(root)
+    if mode == "on":
+        mode = cfg.get("mode_before_off") if cfg.get("mode_before_off") in ("ask", "auto", "manual") else "ask"
+    elif mode == "off" and cfg.get("mode") in ("ask", "auto", "manual"):
+        cfg["mode_before_off"] = cfg["mode"]
     cfg["mode"] = mode
     cfg["guard"] = mode != "off"
     with open(os.path.join(d, CONFIG_FILE), "w") as f:
@@ -463,7 +714,7 @@ def copy_to_clipboard(text):
     return False
 
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 GUARD_LOG = "guard.log"
 TERMINAL_APPS = {  # TERM_PROGRAM value -> macOS process names
     "Apple_Terminal": ["Terminal"], "iTerm.app": ["iTerm2", "iTerm"], "vscode": ["Code", "Cursor", "Windsurf"],
@@ -617,6 +868,9 @@ def cmd_doctor(root):
     print("  mode             : %s" % get_mode(root))
     print("  auto_send        : %s" % (load_config(root).get("auto_send") is not False))
     print("  stored secrets   : %d" % len(load_vault(root)))
+    p = get_protect(root)
+    print("  protecting       : %s" % (", ".join(k for k in PROTECT_KEYS if p[k]) or "(nothing)"))
+    print("  allowed values   : %d" % len(load_allowlist(root)))
     m = load_models(root)
     print("  model routing    : %s" % (models_line(m) if m else "not set up (Claude asks once)"))
     print("  pop-up available : %s" % _gui_available())
@@ -698,6 +952,38 @@ def ask_choice(summary):
     return "manual"  # cancelled or closed
 
 
+def _tag_admin(root, what, args):
+    if what == "allow":
+        if not args:
+            return "Usage: #guard-allow VALUE [VALUE ...]  (a domain, *.domain, URL, IP or IP range like 10.0.0.0/8)"
+        added = add_allow(root, args)
+        msg = ("Gatekeeper will let these through in this project (saved in .gatekeeper/guard-allow.txt):\n  "
+               + "\n  ".join(args) + ("" if added else "\n(they were already allowed)"))
+        left = still_in_vault(root, args)
+        if left:
+            msg += ("\nThey're still stored in the vault as %s, so command output keeps masking them. To stop "
+                    "that, run in your terminal: python3 .gatekeeper/vault.py remove NAME"
+                    % ", ".join("{{%s}}" % n for n in left))
+        return msg + "\nNow send your message again."
+    if what == "unallow":
+        if not args:
+            return "Usage: #guard-unallow VALUE [VALUE ...]"
+        removed = remove_allow(root, args)
+        return ("Gatekeeper will guard these again: " + ", ".join(removed)) if removed else \
+            "None of those were in the allow list."
+    # protect
+    if len(args) == 2 and args[0].lower() in PROTECT_KEYS and args[1].lower() in ("on", "off"):
+        set_protect(root, args[0].lower(), args[1].lower() == "on")
+    elif args:
+        return ("Usage: #guard-protect CATEGORY on|off   categories: " + ", ".join(PROTECT_KEYS))
+    return "Gatekeeper protects in this project:\n" + _protect_table(root)
+
+
+def _protect_table(root):
+    p = get_protect(root)
+    return "\n".join("  %-15s %-3s  %s" % (k, "on" if p[k] else "off", PROTECT_HELP[k]) for k in PROTECT_KEYS)
+
+
 def hook_prompt():
     try:
         data = json.load(sys.stdin)
@@ -708,13 +994,23 @@ def hook_prompt():
     stripped = prompt.lstrip()
     front_app = frontmost_app()
 
+    # Allow-list / protect tags: the message is used up by the tag and never reaches Claude.
+    m = re.match(r"#guard-(allow|unallow|protect)\b(.*)", stripped, re.S | re.I)
+    if m:
+        what, args = m.group(1).lower(), [a for a in re.split(r"[\s,]+", m.group(2).strip()) if a]
+        _emit({"decision": "block", "reason": _tag_admin(root, what, args),
+               "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "suppressOriginalPrompt": True}})
+        return 0
+
     # Mode-switch tags at the start of a message, for example "#guard-auto".
     for tag, mode in sorted(TAG_MODES.items(), key=lambda kv: -len(kv[0])):
         if stripped.startswith(tag):
             set_mode(root, mode)
+            mode = get_mode(root)
             stripped = stripped[len(tag):].lstrip()
             if mode == "off" or not stripped:
-                note = {"off": "Secrets guard is OFF for this project. Turn it back on with #guard-on.",
+                note = {"off": "Gatekeeper is OFF for this project: messages, files and commands are not checked. "
+                               "Turn it back on with /gatekeeper:enable or #guard-on.",
                         "ask": "Secrets guard is ON (asks each time).",
                         "auto": "Secrets guard is ON (auto placeholders).",
                         "manual": "Secrets guard is ON (manual placeholders)."}[mode]
@@ -729,7 +1025,7 @@ def hook_prompt():
 
     mode = get_mode(root)
     if mode == "off":
-        if detect(prompt, load_vault(root), load_allowlist(root), load_watchlist(root)):
+        if detect(prompt, load_vault(root), load_allowlist(root), load_watchlist(root), get_protect(root)):
             _emit({"systemMessage": "Secrets guard is OFF: this message reached Claude with real credentials. "
                                     "Start a message with #guard-on to turn it back on."})
         return 0
@@ -737,7 +1033,7 @@ def hook_prompt():
         return 0
 
     vault = load_vault(root)
-    findings = detect(prompt, vault, load_allowlist(root), load_watchlist(root))
+    findings = detect(prompt, vault, load_allowlist(root), load_watchlist(root), get_protect(root))
     if findings:
         stored = store_findings(root, findings)
         pairs = [(name, value) for (_, value), (name, _) in zip(findings, stored)]
@@ -747,6 +1043,11 @@ def hook_prompt():
             label = kind.replace("_", " ").lower()
             lines.append("  - %s -> {{%s}}%s" % (label, name, "" if is_new else " (already in vault)"))
         summary = "\n".join(lines)
+        hostish = [v for (k, v) in findings if k in HOST_KINDS or k.endswith(("_HOST", "_IP", "ENDPOINT"))]
+        if hostish:
+            summary += ("\n\nNot secret? Un-gatekeep it for this project by sending a message that starts with:\n"
+                        "    #guard-allow " + " ".join(sorted(set(hostish))) + "\n"
+                        "(a domain also lets its subdomains through; see the README for more options).")
 
         action = mode
         if mode == "ask":
@@ -769,7 +1070,7 @@ def hook_prompt():
                 "They are now saved only on this computer, in .gatekeeper/vault.json:\n" + summary + "\n\n")
         if action == "auto":
             copied = copy_to_clipboard(rewritten)
-            clean = not detect(rewritten, load_vault(root), load_allowlist(root), load_watchlist(root))
+            clean = not detect(rewritten, load_vault(root), load_allowlist(root), load_watchlist(root), get_protect(root))
             if not copied:
                 sending, why = False, "no clipboard tool found"
             elif not clean:
@@ -801,8 +1102,8 @@ def hook_prompt():
         tail = ("Real API calls still work with placeholders: Claude runs them through vault.py, which swaps "
                 "the real values in on your computer.\n"
                 "Other options: start a message with #guard-off to send it with real values once, "
-                "#guard-off-project to switch the guard off for testing, #guard-auto or #guard-manual to stop "
-                "being asked, #guard-on to ask again.")
+                "/gatekeeper:disable to switch the guard off for this project, #guard-auto or #guard-manual to "
+                "stop being asked, #guard-on to ask again.")
         _emit({
             "decision": "block",
             "reason": head + body + tail,
@@ -1020,8 +1321,9 @@ def hook_session():
     mode = get_mode(root)
     names = sorted(load_vault(root))
     if mode == "off":
-        guard = ("Secrets guard is OFF for this project (the user chose this for testing). Still never copy a "
-                 "real credential into files, docs or commits.")
+        guard = ("Gatekeeper's secrets guard is OFF for this project (the user switched it off). Still never copy "
+                 "a real credential into files, docs or commits. The user can turn it back on with "
+                 "/gatekeeper:enable.")
     else:
         guard = (
             "Secrets guard is ON (mode: %s). You only ever see credentials as placeholders like {{SERVER_IP}}. "
@@ -1059,7 +1361,10 @@ def cmd_init(root):
     allow = os.path.join(d, ALLOW_FILE)
     if not os.path.exists(allow):
         with open(allow, "w") as f:
-            f.write("# Values listed here (one per line) are never treated as secrets.\n")
+            f.write("# Values listed here (one per line) are never gatekept in this project.\n"
+                    "# A domain also covers its subdomains. Examples:\n"
+                    "#   yourcompany.com\n#   *.staging.yourapp.in\n#   https://api.public-service.com\n"
+                    "#   203.0.113.10\n#   10.0.0.0/8\n")
     if not os.path.exists(os.path.join(d, VAULT_FILE)):
         save_vault(root, {})
     print("Secrets vault ready in %s (vault.json is git-ignored)." % d)
@@ -1198,7 +1503,7 @@ def cmd_mask(root, path):
 def cmd_scan(root, path):
     with open(path) as f:
         text = f.read()
-    findings = detect(text, load_vault(root), load_allowlist(root), load_watchlist(root))
+    findings = detect(text, load_vault(root), load_allowlist(root), load_watchlist(root), get_protect(root))
     if not findings:
         print("No secrets found in %s." % path)
         return 0
@@ -1237,6 +1542,49 @@ def main(argv):
         return 0
     if cmd == "models":
         return cmd_models(root, rest)
+    if cmd in ("disable", "enable"):
+        set_mode(root, "off" if cmd == "disable" else "on")
+        if cmd == "disable":
+            print("Gatekeeper is OFF for this project: messages, files and commands are not checked.")
+            print("Turn it back on with /gatekeeper:enable or: python3 .gatekeeper/vault.py enable")
+        else:
+            print("Gatekeeper is ON for this project (mode: %s)." % get_mode(root))
+        return 0
+    if cmd == "status":
+        print("Gatekeeper %s for this project (mode: %s)." % ("OFF" if get_mode(root) == "off" else "ON",
+                                                             get_mode(root)))
+        print(_protect_table(root))
+        allow = sorted(load_allowlist(root))
+        print("Allowed (never gatekept): %s" % (", ".join(allow) if allow else "(none)"))
+        return 0
+    if cmd == "allow":
+        if not rest:
+            for v in sorted(load_allowlist(root)):
+                print(v)
+            return 0
+        if any(PLACEHOLDER_RE.search(v) for v in rest):
+            print("Give the real value (domain, URL, IP or range), not a {{PLACEHOLDER}}.", file=sys.stderr)
+            return 2
+        add_allow(root, rest)
+        print("Allowed in this project: %s" % ", ".join(rest))
+        left = still_in_vault(root, rest)
+        if left:
+            print("Still stored as %s; remove with `vault.py remove NAME` to stop masking it in output."
+                  % ", ".join("{{%s}}" % n for n in left))
+        return 0
+    if cmd == "unallow" and rest:
+        removed = remove_allow(root, rest)
+        print("Guarded again: %s" % (", ".join(removed) or "(nothing matched)"))
+        return 0
+    if cmd == "protect":
+        if len(rest) == 2 and rest[0] in PROTECT_KEYS and rest[1] in ("on", "off"):
+            set_protect(root, rest[0], rest[1] == "on")
+        elif rest:
+            print("Usage: vault.py protect [CATEGORY on|off]  categories: %s" % ", ".join(PROTECT_KEYS),
+                  file=sys.stderr)
+            return 2
+        print(_protect_table(root))
+        return 0
     if cmd == "set" and len(rest) == 1:
         return cmd_set(root, rest[0])
     if cmd == "list":
