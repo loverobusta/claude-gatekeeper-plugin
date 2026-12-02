@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.0 (2026-12-02)
+
+- **`/gatekeeper` command**: run it after installing. It sets up the project and immediately asks the four model-routing questions (research, build, quick, mode), then confirms the guard and the models in a few lines. Run it again to change the models.
+- Claude no longer asks the routing questions on its own. Until `/gatekeeper` has run, routing is off and Claude suggests running it once per session.
+- The credentials guard still runs automatically from install.
+
 ## 1.1.0 (2026-12-02)
 
 - **Works with no commands.** Install the plugin and that's it: the session-start hook sets up `.gatekeeper/` in each project automatically (never in your home folder), the guard blocks credentials, and Claude asks the model-routing questions at the start of its first reply in a new project.

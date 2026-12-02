@@ -21,7 +21,13 @@ Or inside a Claude Code session:
 /plugin install gatekeeper@loverobusta-gatekeeper
 ```
 
-Start a new session. That's all: there are no commands to run. In each project the plugin sets itself up when the session starts (it creates `.gatekeeper/` and adds git-ignore rules), blocks credentials in your messages, and Claude asks the model-routing questions once at the start. To update later: `claude plugin marketplace update loverobusta-gatekeeper` then `claude plugin update gatekeeper@loverobusta-gatekeeper`.
+Start a new session and run:
+
+```
+/gatekeeper
+```
+
+It sets the project up (it creates `.gatekeeper/` and adds git-ignore rules) and immediately asks which models to use for research, building and quick questions. The credentials guard runs automatically from the moment the plugin is installed, with or without `/gatekeeper`. Run `/gatekeeper` again any time to change the models. To update later: `claude plugin marketplace update loverobusta-gatekeeper` then `claude plugin update gatekeeper@loverobusta-gatekeeper`.
 
 **Turn it on for a whole team:** commit this to the project's `.claude/settings.json`:
 
@@ -109,7 +115,7 @@ Fine-tuning: values that should never count as secrets go in `.gatekeeper/guard-
 
 ## Model routing
 
-In the first session in a project, Claude asks four quick questions (selectable options) at the start of its first reply, saves the answers in `.gatekeeper/config.json`, and carries on with your request. Every later session starts with one line showing the choice.
+Run `/gatekeeper` and Claude asks four quick questions (selectable options) straight away, then saves the answers in `.gatekeeper/config.json`. Every later session starts with one line showing the choice. Until you run it, routing is off and Claude reminds you once per session.
 
 | Kind of work | Examples | Default |
 |---|---|---|
@@ -149,6 +155,7 @@ PRD Writer 1.6.0 still contains its own copy of the guard (in `.prd/`). Don't en
 .claude-plugin/marketplace.json   marketplace "loverobusta-gatekeeper"
 hooks/hooks.json                  SessionStart, UserPromptSubmit, PreToolUse
 scripts/vault.py                  vault, guard hooks, run/render/reveal, model-routing config
+skills/gatekeeper/SKILL.md        /gatekeeper: setup + model-routing questions
 skills/secrets-guard/SKILL.md     rules Claude follows with placeholders (not a slash command)
 skills/model-routing/SKILL.md     ask once, classify, route (not a slash command)
 agents/researcher.md              Opus helper

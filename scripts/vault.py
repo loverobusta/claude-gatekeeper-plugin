@@ -463,7 +463,7 @@ def copy_to_clipboard(text):
     return False
 
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 GUARD_LOG = "guard.log"
 TERMINAL_APPS = {  # TERM_PROGRAM value -> macOS process names
     "Apple_Terminal": ["Terminal"], "iTerm.app": ["iTerm2", "iTerm"], "vscode": ["Code", "Cursor", "Windsurf"],
@@ -955,12 +955,12 @@ def cmd_models(root, rest):
 def _routing_context(root, script):
     m = load_models(root)
     if m is None:
-        return ("Model routing is not set up for this project yet. In your FIRST reply in this session, before "
-                "doing anything else, ask the four model questions from the `model-routing` skill in ONE "
-                "AskUserQuestion call (headers: Research, Build, Quick Qs, Mode; recommended first: Opus, "
-                "Sonnet, Haiku, Auto), then save them with: %s models set research=... execute=... quick=... "
-                "mode=...  and carry on with the user's request. If the user says default or skips, save the "
-                "defaults. Ask only once per project." % script)
+        return ("Model routing is not set up for this project yet, so don't route. Don't ask the model "
+                "questions yourself either: the user sets this up by running /gatekeeper. Add one line at the "
+                "end of your first reply in this session: \"Tip: run /gatekeeper to choose models for "
+                "research, building and quick questions.\" Say it once only. If the user says \"change models\" "
+                "or \"set up model routing\", follow the `model-routing` skill, saving with: %s models set ..."
+                % script)
     mode = m.get("mode", "auto")
     if mode == "off":
         return "Model routing is off for this project."
@@ -973,7 +973,7 @@ def _routing_context(root, script):
             "build/execute -> %s with model=%s (do tiny edits directly); quick question -> %s with model=%s "
             "(or answer directly if you already know). Split mixed requests (research first, then build). "
             "Say in a few words which helper and model you used. See the `model-routing` skill. Start your "
-            "first reply with: `Models: %s. Say \"change models\" to change.`"
+            "first reply with: `Models: %s. Run /gatekeeper to change.`"
             % (HELPERS["research"], m.get("research"), HELPERS["execute"], m.get("execute"),
                HELPERS["quick"], m.get("quick"), models_line(m)))
 

@@ -1,6 +1,6 @@
 ---
 name: model-routing
-description: Model routing. Use at the start of a session when the session context says model routing isn't set up yet, when the user says "change models" or "which model", and whenever you decide which helper and model should handle a request (Opus for research, Sonnet for building, Haiku for quick questions).
+description: Model routing. Use when the user says "change models", "which model" or "set up model routing", and whenever you decide which helper and model should handle a request (Opus for research, Sonnet for building, Haiku for quick questions).
 user-invocable: false
 ---
 
@@ -14,9 +14,9 @@ Use the right model for each kind of work: big models for research and hard thin
 | **Execute / build** | Coding a defined task or feature, running commands and tests, wiring the DB and config, editing files from a clear instruction | **Sonnet** |
 | **Quick question** | "What's a junction table?", "Where is login handled?", "Does this function retry?", yes/no, one-paragraph answers | **Haiku** |
 
-## 1. Ask once per project
+## 1. Setup (usually via /gatekeeper)
 
-The session context says whether routing is set up. If it isn't, ask **at the start of your first reply** in the session, before doing anything else, then carry on with the user's request. Ask these as **selectable options in one call** (`AskUserQuestion`), with the headers `Research`, `Build`, `Quick Qs` and `Mode`, and the recommended option first in each:
+The user normally sets routing up by running `/gatekeeper`, which asks these questions straight away. Until then, routing is off and the session context tells you to suggest `/gatekeeper` once. If the user asks in plain words ("change models", "set up model routing"), ask the same questions yourself. Ask these as **selectable options in one call** (`AskUserQuestion`), with the headers `Research`, `Build`, `Quick Qs` and `Mode`, and the recommended option first in each:
 
 1. Model for **research and heavy tasks**: Opus *(recommended)* · Sonnet · Fable (if the account has it)
 2. Model for **building / executing**: Sonnet *(recommended)* · Opus · Haiku
@@ -29,7 +29,7 @@ Without the picker, use a short numbered list. If the user says "default" or ski
 python3 .gatekeeper/vault.py models set research=opus execute=sonnet quick=haiku mode=auto
 ```
 
-(Use the plugin path from the session context if `.gatekeeper/vault.py` doesn't exist yet.) To change it later, the user says "change models": ask again and save again. `vault.py models` shows the current choice and `vault.py models reset` clears it.
+(Use the plugin path from the session context if `.gatekeeper/vault.py` doesn't exist yet.) To change it later, the user runs `/gatekeeper` again or says "change models". `vault.py models` shows the current choice and `vault.py models reset` clears it.
 
 ## 2. Classify every request
 

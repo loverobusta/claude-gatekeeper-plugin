@@ -96,7 +96,7 @@ class GatekeeperTest(unittest.TestCase):
         ctx = r["hookSpecificOutput"]["additionalContext"]
         self.assertIn("Secrets guard is ON", ctx)
         self.assertIn("not set up", ctx)
-        self.assertIn("FIRST reply", ctx)
+        self.assertIn("run /gatekeeper", ctx)
         # set up automatically, no init command needed
         self.assertTrue(os.path.exists(os.path.join(self.proj, ".gatekeeper", "vault.py")))
         self.assertTrue(os.path.exists(os.path.join(self.proj, ".gatekeeper", "config.json")))
