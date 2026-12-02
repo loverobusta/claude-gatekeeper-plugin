@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.4.1 (2026-12-02)
+
+- **Auto-send now works in the Claude desktop app.** It clears the message box with Cmd+A and Delete (Ctrl+U only works in terminals), then pastes and presses Enter. It also waits a little longer for the pop-up to close.
+- When auto-send doesn't work, the next blocked message says why. For a missing macOS permission, it names the app to allow (for example **Claude**) and where in System Settings.
+
 ## 1.4.0 (2026-12-02)
 
 - **Copy Claude's commands with real values.** A new `Stop` hook runs after each reply. If the reply has commands that use vault placeholders (for example `curl https://{{ENDPOINT}}/v1/health`), it copies them to your clipboard with the real values, ready for your terminal or debugging console. Claude still sees only placeholders.

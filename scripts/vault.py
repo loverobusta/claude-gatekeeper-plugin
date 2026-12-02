@@ -720,7 +720,7 @@ def copy_to_clipboard(text):
     return False
 
 
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 GUARD_LOG = "guard.log"
 TERMINAL_APPS = {  # TERM_PROGRAM value -> macOS process names
     "Apple_Terminal": ["Terminal"], "iTerm.app": ["iTerm2", "iTerm"], "vscode": ["Code", "Cursor", "Windsurf"],
@@ -823,20 +823,27 @@ def _applescript_list(names):
     return "{" + ", ".join('"%s"' % n.replace('"', "") for n in names) + "}"
 
 
-def _autosend(root, apps_json):
-    import time
-    try:
-        apps = json.loads(apps_json)
-    except ValueError:
-        apps = ALL_TERMINALS
-    time.sleep(0.9)  # let Claude Code show the block message and reset its input
-    script = (
+# Apps whose message box is a normal text field (not a terminal line): clear it with Cmd+A, Delete.
+GUI_INPUT_APPS = ["Claude"]
+
+
+def _autosend_script(apps):
+    """AppleScript that waits for one of APPS to be in front, then replaces its input with the clipboard
+    and presses Enter. Terminals: Ctrl+U clears the line. The Claude desktop app: Cmd+A, Delete."""
+    return (
         'set targets to %s\n'
-        'repeat 16 times\n'
+        'set guiApps to %s\n'
+        'repeat 24 times\n'
         '  tell application "System Events" to set f to name of first application process whose frontmost is true\n'
         '  if targets contains f then\n'
         '    tell application "System Events"\n'
-        '      keystroke "u" using control down\n'
+        '      if guiApps contains f then\n'
+        '        keystroke "a" using command down\n'
+        '        delay 0.1\n'
+        '        key code 51\n'
+        '      else\n'
+        '        keystroke "u" using control down\n'
+        '      end if\n'
         '      delay 0.1\n'
         '      keystroke "v" using command down\n'
         '      delay 0.3\n'
@@ -846,9 +853,19 @@ def _autosend(root, apps_json):
         '  end if\n'
         '  delay 0.25\n'
         'end repeat\n'
-        'return "skipped:" & f' % _applescript_list(apps))
+        'return "skipped:" & f' % (_applescript_list(apps), _applescript_list(GUI_INPUT_APPS)))
+
+
+def _autosend(root, apps_json):
+    import time
     try:
-        r = subprocess.run(["osascript", "-e", script], capture_output=True, timeout=15)
+        apps = json.loads(apps_json)
+    except ValueError:
+        apps = ALL_TERMINALS
+    # Let Claude Code show the block message, the pop-up close and the input box reset.
+    time.sleep(1.2)
+    try:
+        r = subprocess.run(["osascript", "-e", _autosend_script(apps)], capture_output=True, timeout=20)
         out = r.stdout.decode().strip()
         err = r.stderr.decode().strip()
     except (OSError, subprocess.SubprocessError) as e:
@@ -856,13 +873,39 @@ def _autosend(root, apps_json):
     if out.startswith("sent:"):
         guard_log(root, "autosend_sent", app=out[5:])
     elif out.startswith("skipped:"):
-        guard_log(root, "autosend_skipped", reason="front app was %s, expected one of %s" % (out[8:], apps))
+        guard_log(root, "autosend_skipped", reason="the app in front was %s, not %s"
+                  % (out[8:], " / ".join(apps)))
     else:
-        hint = ("macOS Accessibility permission missing for your terminal app"
-                if ("1002" in err or "assistive" in err.lower() or "not allowed" in err.lower()
-                    or "-1719" in err or "-25211" in err) else err[:200])
+        app = next((a for a in apps if a in GUI_INPUT_APPS), None) or (apps[0] if apps else "your terminal")
+        if ("1002" in err or "assistive" in err.lower() or "not allowed" in err.lower()
+                or "-1719" in err or "-25211" in err or "-1743" in err):
+            hint = ("macOS hasn't allowed %s to send keystrokes. Open System Settings > Privacy & Security > "
+                    "Accessibility and switch on %s (add it with + if it isn't listed), and under Automation "
+                    "allow it to control System Events. Then restart %s." % (app, app, app))
+        else:
+            hint = err[:200] or "unknown error"
         guard_log(root, "autosend_failed", reason=hint)
     return 0
+
+
+def last_autosend_problem(root):
+    """Why the most recent auto-send didn't work, or None if it worked (or never ran)."""
+    p = os.path.join(vault_dir(root), GUARD_LOG)
+    try:
+        with open(p) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if ev.get("event") == "autosend_sent":
+            return None
+        if ev.get("event") in ("autosend_failed", "autosend_skipped"):
+            return ev.get("reason") or "unknown"
+    return None
 
 
 def cmd_doctor(root):
@@ -891,8 +934,9 @@ def cmd_doctor(root):
         ok = r.returncode == 0
         print("  System Events    : %s" % ("ok" if ok else "blocked: " + r.stderr.decode().strip()[:160]))
         if not ok:
-            print("    -> allow your terminal app in System Settings > Privacy & Security > Automation "
-                  "(System Events) and > Accessibility, then restart the terminal.")
+            print("    -> allow the app you run Claude Code in (Terminal, iTerm, VS Code or the Claude desktop "
+                  "app) in System Settings > Privacy & Security > Automation (System Events) and > "
+                  "Accessibility, then restart that app.")
     p = os.path.join(vault_dir(root), GUARD_LOG)
     if os.path.exists(p):
         print("  last guard events:")
@@ -956,6 +1000,12 @@ def ask_choice(summary):
     elif out.returncode not in (0, 1):
         return None  # zenity: 1 = cancelled, anything else = could not show
     return "manual"  # cancelled or closed
+
+
+def _autosend_note(root):
+    problem = last_autosend_problem(root)
+    return ("\n\nLast time, auto-send didn't work: %s\nRun `python3 .gatekeeper/vault.py doctor` to check."
+            % problem) if problem else ""
 
 
 def _tag_admin(root, what, args):
@@ -1204,7 +1254,7 @@ def hook_prompt():
                     "reason": ("Secrets guard: credentials replaced with placeholders. Sending this instead:\n\n"
                                "    " + rewritten.replace("\n", "\n    ") + "\n\n"
                                "(Saved in .gatekeeper/vault.json:\n" + summary + ")\n"
-                               "If it doesn't send by itself in a moment, press Cmd+V and Enter."),
+                               "If it doesn't send by itself in a moment, press Cmd+V and Enter." + _autosend_note(root)),
                     "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "suppressOriginalPrompt": True},
                 })
                 return 0

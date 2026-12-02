@@ -221,6 +221,34 @@ class GatekeeperTest(unittest.TestCase):
         self.assertEqual(r["decision"], "block")
         self.assertIn("ping 78.23.42.3", r["reason"])
         self.assertIn("NOT sent to Claude", r["reason"])
+    # ------------------------------------------------------- 1.4.1 auto-send in the Claude desktop app
+    def test_autosend_script_handles_desktop_app(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("vault", VAULT)
+        v = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(v)
+        script = v._autosend_script(["Claude", "Terminal"])
+        self.assertIn('set guiApps to {"Claude"}', script)
+        self.assertIn('keystroke "a" using command down', script)   # desktop app: select all
+        self.assertIn('keystroke "u" using control down', script)   # terminals: clear line
+        self.assertIn('keystroke "v" using command down', script)
+        self.assertIn("key code 36", script)
+
+    def test_block_message_explains_last_autosend_failure(self):
+        self.run_vault(["init"])
+        log = os.path.join(self.proj, ".gatekeeper", "guard.log")
+        with open(log, "w") as f:
+            f.write(json.dumps({"event": "autosend_failed",
+                                "reason": "macOS hasn't allowed Claude to send keystrokes."}) + "\n")
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("vault", VAULT)
+        v = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(v)
+        self.assertIn("allowed Claude", v.last_autosend_problem(self.proj))
+        self.assertIn("doctor", v._autosend_note(self.proj))
+        with open(log, "a") as f:
+            f.write(json.dumps({"event": "autosend_sent", "app": "Claude"}) + "\n")
+        self.assertIsNone(v.last_autosend_problem(self.proj))
 
 
 if __name__ == "__main__":
