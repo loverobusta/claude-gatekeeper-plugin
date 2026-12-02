@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.4.0 (2026-12-02)
+
+- **Copy Claude's commands with real values.** A new `Stop` hook runs after each reply. If the reply has commands that use vault placeholders (for example `curl https://{{ENDPOINT}}/v1/health`), it copies them to your clipboard with the real values, ready for your terminal or debugging console. Claude still sees only placeholders.
+- **`#guard-reveal`** shows Claude's last reply with real values right in Claude Code, without sending anything to Claude. `vault.py last` does the same in your terminal. Both use `.gatekeeper/last-reply.revealed.md`, which is git-ignored and blocked from Claude.
+- `vault.py autoreveal on|off` switches the automatic clipboard copy.
+- Claude is told to put runnable commands in code blocks with placeholders, so they can be copied.
+
 ## 1.3.0 (2026-12-02)
 
 - **Gatekeeps more:** private IPs, every URL endpoint host (the path stays visible), SSH targets and any domain name, as well as public IPs, RDS and other database endpoints, and secrets. Well-known public sites (github.com, npmjs.com, google.com…), localhost, file names and code like `req.body` are left alone.

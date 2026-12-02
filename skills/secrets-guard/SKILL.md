@@ -32,7 +32,8 @@ Goal: you work with **placeholders only** (`{{SERVER_IP}}`, `{{DB_HOST}}`, `{{DA
    - Don't repeat it. Refer to it by a placeholder from then on (`{{SERVER_IP}}`).
    - Tell the user once, plainly: the value was visible to the AI in this conversation. Suggest storing it with `set`, and rotating it if it is a password, token or key.
    - If it landed in a file, run `python3 .gatekeeper/vault.py mask FILE`.
-9. Before finishing a doc or config write-up, run `python3 .gatekeeper/vault.py scan <file>` and fix anything it reports.
+9. **Commands for the user to run** (in their terminal, a debugging console, Postman and so on): write them in a fenced code block with the placeholders. After your reply, Gatekeeper copies every code block that uses placeholders to the user's clipboard with the real values, and the user can type `#guard-reveal` to see the whole reply with real values. Don't tell the user to replace placeholders by hand, and never try to show the real values yourself.
+10. Before finishing a doc or config write-up, run `python3 .gatekeeper/vault.py scan <file>` and fix anything it reports.
 
 ## First-time setup in a project
 

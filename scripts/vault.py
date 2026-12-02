@@ -34,6 +34,11 @@ Switching the guard (agent-safe, also available as /gatekeeper:disable and /gate
   python3 .gatekeeper/vault.py enable                 turn it back on (previous mode)
   python3 .gatekeeper/vault.py status                 on/off, protected categories, allow list
 
+Seeing Claude's output with real values (or type #guard-reveal in Claude Code):
+  python3 .gatekeeper/vault.py last                   print Claude's last reply with real values
+  python3 .gatekeeper/vault.py autoreveal [on|off]    copy each reply's commands to the clipboard with
+                                               real values (on by default)
+
 Un-gatekeeping (or send a message starting with #guard-allow VALUE):
   python3 .gatekeeper/vault.py allow VALUE...         never gatekeep VALUE: a domain (covers its
                                                subdomains), *.domain, URL, IP or CIDR range
@@ -53,6 +58,7 @@ Hook entry points (used by the Claude Code plugin):
   vault.py hook-session   SessionStart: guard status + model routing for Claude
   vault.py hook-prompt    UserPromptSubmit gatekeeper
   vault.py hook-tool      PreToolUse gatekeeper
+  vault.py hook-stop      Stop: copy the reply's commands with real values to the clipboard
 """
 import fnmatch
 import getpass
@@ -100,7 +106,7 @@ def ensure_vault_dir(root):
     gi = os.path.join(d, ".gitignore")
     if not os.path.exists(gi):
         with open(gi, "w") as f:
-            f.write("# Never commit real secrets\nvault.json\nguard.log\n.autosend\n")
+            f.write("# Never commit real secrets\nvault.json\nguard.log\n.autosend\n*.revealed.*\n")
     script = os.path.join(d, "vault.py")
     if not os.path.exists(script) and os.path.abspath(script) != os.path.abspath(__file__):
         try:
@@ -714,7 +720,7 @@ def copy_to_clipboard(text):
     return False
 
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 GUARD_LOG = "guard.log"
 TERMINAL_APPS = {  # TERM_PROGRAM value -> macOS process names
     "Apple_Terminal": ["Terminal"], "iTerm.app": ["iTerm2", "iTerm"], "vscode": ["Code", "Cursor", "Windsurf"],
@@ -984,6 +990,112 @@ def _protect_table(root):
     return "\n".join("  %-15s %-3s  %s" % (k, "on" if p[k] else "off", PROTECT_HELP[k]) for k in PROTECT_KEYS)
 
 
+# ---------------------------------------------------------------- reveal Claude's output
+
+LAST_REPLY = "last-reply.revealed.md"
+FENCED = re.compile(r"```[^\n]*\n(.*?)```", re.S)
+INLINE_CODE = re.compile(r"`([^`\n]+)`")
+
+
+def last_assistant_text(transcript_path):
+    """Text of Claude's latest reply (everything Claude wrote since the user's last message)."""
+    if not transcript_path or not os.path.exists(transcript_path):
+        return ""
+    parts = []
+    try:
+        with open(transcript_path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if obj.get("isSidechain"):
+                    continue
+                msg = obj.get("message") or {}
+                content = msg.get("content")
+                if obj.get("type") == "user" and not obj.get("isMeta"):
+                    is_tool_result = isinstance(content, list) and any(
+                        isinstance(c, dict) and c.get("type") == "tool_result" for c in content)
+                    if not is_tool_result:
+                        parts = []
+                elif obj.get("type") == "assistant":
+                    if isinstance(content, str):
+                        parts.append(content)
+                    elif isinstance(content, list):
+                        parts.extend(c.get("text", "") for c in content
+                                     if isinstance(c, dict) and c.get("type") == "text" and c.get("text"))
+    except OSError:
+        return ""
+    return "\n\n".join(p for p in parts if p.strip())
+
+
+def _uses_vault(text, vault):
+    return any(n in vault for n in PLACEHOLDER_RE.findall(text or ""))
+
+
+def revealed_commands(text, vault):
+    """Code blocks (or inline code) from TEXT that use vault placeholders, with real values filled in."""
+    blocks = [b.rstrip("\n") for b in FENCED.findall(text) if _uses_vault(b, vault)]
+    if not blocks:
+        blocks = [c for c in INLINE_CODE.findall(FENCED.sub("", text)) if _uses_vault(c, vault)]
+    return [substitute(b, vault)[0] for b in blocks]
+
+
+def write_last_reply(root, revealed):
+    d = ensure_vault_dir(root)
+    p = os.path.join(d, LAST_REPLY)
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(revealed + "\n")
+    return p
+
+
+def hook_stop():
+    """After each Claude reply: put its commands, with real values, on the user's clipboard."""
+    try:
+        data = json.load(sys.stdin)
+    except ValueError:
+        return 0
+    root = project_root(data.get("cwd"))
+    if get_mode(root) == "off" or load_config(root).get("auto_reveal") is False:
+        return 0
+    vault = load_vault(root)
+    if not vault:
+        return 0
+    text = last_assistant_text(data.get("transcript_path"))
+    if not _uses_vault(text, vault):
+        return 0
+    write_last_reply(root, substitute(text, vault)[0])
+    cmds = revealed_commands(text, vault)
+    if cmds and copy_to_clipboard("\n\n".join(cmds)):
+        note = ("Gatekeeper: %d command%s from this reply copied to your clipboard with the real values. "
+                % (len(cmds), "" if len(cmds) == 1 else "s"))
+    else:
+        note = "Gatekeeper: this reply uses placeholders. "
+    note += "Type #guard-reveal to see the whole reply with real values (only you see it)."
+    guard_log(root, "revealed", commands=len(cmds))
+    _emit({"systemMessage": note})
+    return 0
+
+
+def _reveal_last(root, transcript_path):
+    vault = load_vault(root)
+    text = last_assistant_text(transcript_path)
+    if not text:
+        return "Gatekeeper: there's no reply from Claude to reveal yet."
+    if not _uses_vault(text, vault):
+        return "Gatekeeper: Claude's last reply doesn't use any vault placeholders, so there is nothing to reveal."
+    full = substitute(text, vault)[0]
+    write_last_reply(root, full)
+    cmds = revealed_commands(text, vault)
+    copied = copy_to_clipboard("\n\n".join(cmds) if cmds else full)
+    head = ("Claude's last reply with real values (shown only to you; this message was NOT sent to Claude). "
+            + ("%s copied to your clipboard.\n" % ("The commands are" if cmds else "It is") if copied else "\n"))
+    if cmds:
+        head += "\nCommands:\n\n" + "\n\n".join("    " + c.replace("\n", "\n    ") for c in cmds) + "\n"
+    return head + "\nFull reply:\n\n" + full
+
+
 def hook_prompt():
     try:
         data = json.load(sys.stdin)
@@ -993,6 +1105,12 @@ def hook_prompt():
     root = project_root(data.get("cwd"))
     stripped = prompt.lstrip()
     front_app = frontmost_app()
+
+    # Show Claude's last reply with real values: the tag never reaches Claude.
+    if re.match(r"#guard-reveal\b", stripped, re.I):
+        _emit({"decision": "block", "reason": _reveal_last(root, data.get("transcript_path")),
+               "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "suppressOriginalPrompt": True}})
+        return 0
 
     # Allow-list / protect tags: the message is used up by the tag and never reaches Claude.
     m = re.match(r"#guard-(allow|unallow|protect)\b(.*)", stripped, re.S | re.I)
@@ -1173,8 +1291,8 @@ def hook_tool():
             if inner and (BASH_PROTECTED.search(inner) or BASH_ENV_DUMP.search(inner)):
                 return _deny(advice)
             return 0
-        if re.search(r"vault\.py\s+(set|reveal|remove)\b", cmd):
-            return _deny("Secrets guard: `set`, `reveal` and `remove` are for the user to run in their own "
+        if re.search(r"vault\.py\s+(set|reveal|remove|last)\b", cmd):
+            return _deny("Secrets guard: `set`, `reveal`, `last` and `remove` are for the user to run in their own "
                          "terminal. Ask the user to run it.")
         if BASH_PROTECTED.search(cmd) or BASH_ENV_DUMP.search(cmd):
             return _deny(advice)
@@ -1330,7 +1448,10 @@ def hook_session():
             "Stored placeholders: %s. Never ask for or try to learn real values. Run commands that use them "
             "with: %s run -- \"<command with {{NAME}} or $NAME>\" (output comes back masked). Fill config "
             "files with: %s render TEMPLATE OUT. Never read .env, .gatekeeper/vault.json or *.revealed.* "
-            "files. Details: the `secrets-guard` skill."
+            "files. When you give the user a command to run (for debugging, a console, a terminal), put it in a "
+            "fenced code block using the placeholders: Gatekeeper copies it to the user's clipboard with the real "
+            "values after your reply, so don't ask them to replace placeholders by hand. Details: the "
+            "`secrets-guard` skill."
             % (mode, ", ".join("{{%s}}" % n for n in names) or "(none yet)", script, script))
         if not os.path.isdir(d):
             guard += " (No .gatekeeper/ folder here: run `%s init` once if you need run/render.)" % script
@@ -1525,6 +1646,8 @@ def main(argv):
         return hook_prompt()
     if cmd == "hook-tool":
         return hook_tool()
+    if cmd == "hook-stop":
+        return hook_stop()
     if cmd == "_autosend" and len(rest) == 2:
         return _autosend(rest[0], rest[1])
     if cmd in ("doctor", "version"):
@@ -1549,6 +1672,26 @@ def main(argv):
             print("Turn it back on with /gatekeeper:enable or: python3 .gatekeeper/vault.py enable")
         else:
             print("Gatekeeper is ON for this project (mode: %s)." % get_mode(root))
+        return 0
+    if cmd == "last":
+        p = os.path.join(vault_dir(root), LAST_REPLY)
+        if not os.path.exists(p):
+            print("No revealed reply yet. It appears after Claude replies with placeholders.")
+            return 1
+        with open(p) as f:
+            sys.stdout.write(f.read())
+        return 0
+    if cmd == "autoreveal":
+        if rest and rest[0] in ("on", "off"):
+            d = ensure_vault_dir(root)
+            cfg = load_config(root)
+            cfg["auto_reveal"] = rest[0] == "on"
+            with open(os.path.join(d, CONFIG_FILE), "w") as f:
+                json.dump(cfg, f, indent=2)
+        on = load_config(root).get("auto_reveal") is not False
+        print("Auto-reveal is %s: %s" % ("ON" if on else "OFF", "after each reply that uses placeholders, its "
+              "commands are copied to your clipboard with real values." if on else "use #guard-reveal or "
+              "`vault.py last` when you need real values."))
         return 0
     if cmd == "status":
         print("Gatekeeper %s for this project (mode: %s)." % ("OFF" if get_mode(root) == "off" else "ON",

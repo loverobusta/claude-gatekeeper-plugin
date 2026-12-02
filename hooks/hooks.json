@@ -1,5 +1,5 @@
 {
-  "description": "Gatekeeper: stops credentials in your messages before Claude sees them, keeps the agent out of secret files, and tells Claude the project's model routing at the start of each session.",
+  "description": "Gatekeeper: stops credentials in your messages before Claude sees them, keeps the agent out of secret files, copies Claude's commands to your clipboard with real values, and tells Claude the project's model routing at the start of each session.",
   "hooks": {
     "SessionStart": [
       {
@@ -31,6 +31,17 @@
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/vault.py\" hook-tool",
             "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/vault.py\" hook-stop",
+            "timeout": 15
           }
         ]
       }

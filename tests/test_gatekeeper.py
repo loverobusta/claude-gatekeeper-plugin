@@ -175,6 +175,52 @@ class GatekeeperTest(unittest.TestCase):
         self.assertIn("OFF", r["reason"])
         r = self.hook("hook-prompt", {"prompt": "#guard-enable"})
         self.assertIn("ON", r["reason"])
+    # ------------------------------------------------------- 1.4.0 reveal output
+    def _transcript(self, reply):
+        t = os.path.join(self.proj, "t.jsonl")
+        with open(t, "w") as f:
+            f.write(json.dumps({"type": "user", "message": {"role": "user", "content": "debug it"}}) + "\n")
+            f.write(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "name": "Bash", "input": {"command": "x"}}]}}) + "\n")
+            f.write(json.dumps({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "content": "ok"}]}}) + "\n")
+            f.write(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "text", "text": reply}]}}) + "\n")
+        return t
+
+    def test_stop_hook_reveals_commands(self):
+        self.hook("hook-prompt", {"prompt": "api https://api.grazy.in/v1 on 78.23.42.3"})
+        reply = ("Run this in your console:\n\n```bash\ncurl -s https://{{ENDPOINT}}/v1/health\n"
+                 "ssh root@{{SERVER_IP}}\n```\nand tell me the output.")
+        r = self.hook("hook-stop", {"transcript_path": self._transcript(reply)})
+        self.assertIn("#guard-reveal", r["systemMessage"])
+        self.assertNotIn("api.grazy.in", r["systemMessage"])
+        with open(os.path.join(self.proj, ".gatekeeper", "last-reply.revealed.md")) as f:
+            full = f.read()
+        self.assertIn("curl -s https://api.grazy.in/v1/health", full)
+        self.assertIn("ssh root@78.23.42.3", full)
+        # Claude can't read it or print it
+        r = self.hook("hook-tool", {"tool_name": "Read", "tool_input": {
+            "file_path": os.path.join(self.proj, ".gatekeeper", "last-reply.revealed.md")}})
+        self.assertEqual(r["hookSpecificOutput"]["permissionDecision"], "deny")
+        r = self.hook("hook-tool", {"tool_name": "Bash", "tool_input": {"command": "python3 .gatekeeper/vault.py last"}})
+        self.assertEqual(r["hookSpecificOutput"]["permissionDecision"], "deny")
+        rc, out, _ = self.run_vault(["last"])
+        self.assertIn("https://api.grazy.in/v1/health", out)
+
+    def test_stop_hook_quiet_without_placeholders(self):
+        self.hook("hook-prompt", {"prompt": "ip 78.23.42.3"})
+        self.assertIsNone(self.hook("hook-stop", {"transcript_path": self._transcript("All tests pass.")}))
+        self.run_vault(["autoreveal", "off"])
+        self.assertIsNone(self.hook("hook-stop", {"transcript_path": self._transcript("`ssh {{SERVER_IP}}`")}))
+
+    def test_guard_reveal_tag(self):
+        self.hook("hook-prompt", {"prompt": "ip 78.23.42.3"})
+        t = self._transcript("Try `ping {{SERVER_IP}}` from your laptop.")
+        r = self.hook("hook-prompt", {"prompt": "#guard-reveal", "transcript_path": t})
+        self.assertEqual(r["decision"], "block")
+        self.assertIn("ping 78.23.42.3", r["reason"])
+        self.assertIn("NOT sent to Claude", r["reason"])
 
 
 if __name__ == "__main__":
