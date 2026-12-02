@@ -97,15 +97,15 @@ Or run `python3 .gatekeeper/vault.py mode ask|auto|manual|off`.
 - **To see a file with real values**, run `python3 .gatekeeper/vault.py reveal FILE` yourself. It writes `FILE.revealed.<ext>`, which is git-ignored and blocked from Claude.
 - **Claude can't read secret files**: `.env`, `.gatekeeper/vault.json`, `*.revealed.*`, keys and `.pem` files are blocked by a hook. `.env.example` and `.env.template` stay readable.
 
-### Copy Claude's commands with the real values
+### See Claude's replies with the real values
 
-When you're debugging, Claude often answers with a command for you to run, such as `curl https://{{ENDPOINT}}/v1/health`. You don't need to replace the placeholders by hand:
+When you're debugging, Claude often answers with a command for you to run. Claude writes it with placeholders, for example `curl https://{{ENDPOINT}}/v1/health`, but **on your screen you see the real values**: `curl https://api.yourapp.in/v1/health`. You can copy it straight from the chat into your terminal, debugging console or Postman, even when there are many steps.
 
-- **Automatically:** after every reply that contains commands with placeholders, Gatekeeper copies those commands **with the real values** to your clipboard. A short line under the reply tells you, for example "Gatekeeper: 2 commands from this reply copied to your clipboard with the real values." Paste them straight into your terminal, debugging console or Postman.
-- **The whole reply:** type `#guard-reveal` in Claude Code. You see Claude's last reply with every placeholder filled in, and its commands are copied again. That message is never sent to Claude.
-- **From your terminal:** `python3 .gatekeeper/vault.py last` prints the last reply with real values. It's also saved in `.gatekeeper/last-reply.revealed.md`, which is git-ignored and blocked from Claude.
+This is display-only. Claude Code keeps the original text in the transcript and in what Claude reads, so **Claude never sees the real values**. It uses Claude Code's `MessageDisplay` hook, which needs Claude Code 2.1.152 or later.
 
-Claude still only ever sees placeholders: the real values are filled in on your computer, after Claude has written its reply. To stop the automatic clipboard copy, run `python3 .gatekeeper/vault.py autoreveal off` (and `on` to turn it back on). `#guard-reveal` keeps working either way.
+- **Switch it off or on:** `python3 .gatekeeper/vault.py showreal off` (or `on`).
+- **If a reply still shows placeholders** (verbose mode, or text that Claude Code doesn't pass through the display hook): type `#guard-reveal`. You see the last reply with real values, its commands are copied to your clipboard, and that message is never sent to Claude. `python3 .gatekeeper/vault.py last` does the same in your terminal.
+- **Clipboard auto-copy** (off by default): `python3 .gatekeeper/vault.py autoreveal on` also copies each reply's commands to your clipboard with real values.
 
 ### What gets gatekept
 
@@ -217,14 +217,15 @@ python3 .gatekeeper/vault.py models reset    # ask again
 
 **Gatekeeper makes no network requests.** It sends nothing anywhere: no telemetry, no analytics and no downloads. Everything below happens on your own computer.
 
-**What runs.** Four Claude Code hooks call `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/vault.py` (Python standard library only, no packages):
+**What runs.** Five Claude Code hooks call `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/vault.py` (Python standard library only, no packages):
 
 | Hook | What it does |
 |---|---|
 | `SessionStart` | Creates `.gatekeeper/` in the project folder if it's missing (never in your home folder), keeps the project's copy of `vault.py` up to date, and tells Claude the guard status, the placeholder **names** (never values) and the model-routing choice. |
 | `UserPromptSubmit` | Scans each message you send. If it contains a credential, it blocks the message before Claude sees it and stores the value in the local vault. |
 | `PreToolUse` | Denies Claude's tool calls that would read secret files (`.env`, `.gatekeeper/vault.json`, `*.revealed.*`, keys), dump environment variables, or contain a real vault value. |
-| `Stop` | After each Claude reply that uses vault placeholders: writes the reply with real values to `.gatekeeper/last-reply.revealed.md` and copies its commands, with real values, to your clipboard (switch off with `vault.py autoreveal off`). Nothing is sent to Claude. |
+| `MessageDisplay` | Shows you Claude's replies with the real values filled in, on your screen only. Claude Code keeps the original text, with placeholders, in the transcript and in what Claude sees. Switch off with `vault.py showreal off`. |
+| `Stop` | After each Claude reply that uses vault placeholders: writes the reply with real values to `.gatekeeper/last-reply.revealed.md`, for `#guard-reveal` and `vault.py last`. Only if you turn it on with `vault.py autoreveal on`, it also copies the reply's commands to your clipboard. Nothing is sent to Claude. |
 
 **What it stores** (in the project, never uploaded):
 
@@ -237,7 +238,7 @@ python3 .gatekeeper/vault.py models reset    # ask again
 
 **Local programs it uses**, only when needed:
 
-- **Clipboard** (`pbcopy` on macOS, `clip` on Windows, `wl-copy`, `xclip` or `xsel` on Linux): to put the placeholder version of a blocked message on your clipboard, and Claude's commands with real values after a reply.
+- **Clipboard** (`pbcopy` on macOS, `clip` on Windows, `wl-copy`, `xclip` or `xsel` on Linux): to put the placeholder version of a blocked message on your clipboard, and, for `#guard-reveal` or when you turn on `autoreveal`, Claude's commands with real values.
 - **Pop-up** (`osascript` dialog on macOS, `zenity` on Linux): to ask what to do with a blocked message.
 - **Auto-send on macOS** (`lsappinfo` and `osascript` with System Events): Gatekeeper checks which app is in front. Only if it is your terminal, it presses Ctrl+U (clear the input line), Cmd+V (paste the placeholder message) and Enter. This needs the Accessibility permission you grant in System Settings. Switch it off with `"auto_send": false` in `.gatekeeper/config.json`.
 - **`vault.py run`**: runs the command Claude asks for in your shell, with real values filled in and also set as environment variables. It masks the output again before Claude sees it. The command itself does whatever it says, such as `ssh` or `curl`.

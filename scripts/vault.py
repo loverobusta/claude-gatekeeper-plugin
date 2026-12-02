@@ -36,8 +36,10 @@ Switching the guard (agent-safe, also available as /gatekeeper:disable and /gate
 
 Seeing Claude's output with real values (or type #guard-reveal in Claude Code):
   python3 .gatekeeper/vault.py last                   print Claude's last reply with real values
-  python3 .gatekeeper/vault.py autoreveal [on|off]    copy each reply's commands to the clipboard with
-                                               real values (on by default)
+  python3 .gatekeeper/vault.py showreal [on|off]      show real values in Claude's replies on your
+                                               screen (on by default; Claude still sees placeholders)
+  python3 .gatekeeper/vault.py autoreveal [on|off]    also copy each reply's commands to the clipboard
+                                               with real values (off by default)
 
 Un-gatekeeping (or send a message starting with #guard-allow VALUE):
   python3 .gatekeeper/vault.py allow VALUE...         never gatekeep VALUE: a domain (covers its
@@ -58,7 +60,8 @@ Hook entry points (used by the Claude Code plugin):
   vault.py hook-session   SessionStart: guard status + model routing for Claude
   vault.py hook-prompt    UserPromptSubmit gatekeeper
   vault.py hook-tool      PreToolUse gatekeeper
-  vault.py hook-stop      Stop: copy the reply's commands with real values to the clipboard
+  vault.py hook-stop      Stop: keep the reply with real values for the user (and copy commands if on)
+  vault.py hook-display   MessageDisplay: show real values on screen (display only)
 """
 import fnmatch
 import getpass
@@ -732,7 +735,7 @@ def copy_to_clipboard(text):
     return False
 
 
-VERSION = "1.4.2"
+VERSION = "1.5.0"
 GUARD_LOG = "guard.log"
 TERMINAL_APPS = {  # TERM_PROGRAM value -> macOS process names
     "Apple_Terminal": ["Terminal"], "iTerm.app": ["iTerm2", "iTerm"], "vscode": ["Code", "Cursor", "Windsurf"],
@@ -1113,30 +1116,52 @@ def write_last_reply(root, revealed):
 
 
 def hook_stop():
-    """After each Claude reply: put its commands, with real values, on the user's clipboard."""
+    """After each Claude reply that uses placeholders: keep a copy with real values for the user, and
+    (only if the user turned it on with `vault.py autoreveal on`) copy its commands to the clipboard."""
     try:
         data = json.load(sys.stdin)
     except ValueError:
         return 0
     root = project_root(data.get("cwd"))
-    if get_mode(root) == "off" or load_config(root).get("auto_reveal") is False:
+    if get_mode(root) == "off":
         return 0
     vault = load_vault(root)
     if not vault:
         return 0
-    text = last_assistant_text(data.get("transcript_path"))
+    text = data.get("last_assistant_message") or last_assistant_text(data.get("transcript_path"))
     if not _uses_vault(text, vault):
         return 0
     write_last_reply(root, substitute(text, vault)[0])
+    if load_config(root).get("auto_reveal") is not True:
+        return 0
     cmds = revealed_commands(text, vault)
     if cmds and copy_to_clipboard("\n\n".join(cmds)):
-        note = ("Gatekeeper: %d command%s from this reply copied to your clipboard with the real values. "
-                % (len(cmds), "" if len(cmds) == 1 else "s"))
-    else:
-        note = "Gatekeeper: this reply uses placeholders. "
-    note += "Type #guard-reveal to see the whole reply with real values (only you see it)."
-    guard_log(root, "revealed", commands=len(cmds))
-    _emit({"systemMessage": note})
+        guard_log(root, "revealed", commands=len(cmds))
+        _emit({"systemMessage": "Gatekeeper: %d command%s from this reply copied to your clipboard with the "
+                                "real values." % (len(cmds), "" if len(cmds) == 1 else "s")})
+    return 0
+
+
+def hook_display():
+    """MessageDisplay: show the user Claude's text with real values instead of placeholders.
+
+    Display only: Claude Code keeps the original text in the transcript and in what Claude sees."""
+    raw = sys.stdin.read()
+    if "{{" not in raw:
+        return 0  # fast path: nothing to fill in, Claude Code shows the text unchanged
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return 0
+    delta = data.get("delta")
+    if not isinstance(delta, str) or "{{" not in delta:
+        return 0
+    root = project_root(data.get("cwd"))
+    if get_mode(root) == "off" or load_config(root).get("show_real_values") is False:
+        return 0
+    shown, _ = substitute(delta, load_vault(root))
+    if shown != delta:
+        _emit({"hookSpecificOutput": {"hookEventName": "MessageDisplay", "displayContent": shown}})
     return 0
 
 
@@ -1510,10 +1535,9 @@ def hook_session():
             "Stored placeholders: %s. Never ask for or try to learn real values. Run commands that use them "
             "with: %s run -- \"<command with {{NAME}} or $NAME>\" (output comes back masked). Fill config "
             "files with: %s render TEMPLATE OUT. Never read .env, .gatekeeper/vault.json or *.revealed.* "
-            "files. When you give the user a command to run (for debugging, a console, a terminal), put it in a "
-            "fenced code block using the placeholders: Gatekeeper copies it to the user's clipboard with the real "
-            "values after your reply, so don't ask them to replace placeholders by hand. Details: the "
-            "`secrets-guard` skill."
+            "files. Always write placeholders, including in commands for the user to run: Gatekeeper shows the "
+            "user your reply with the real values filled in on their screen (you keep seeing placeholders), so "
+            "don't ask them to replace placeholders by hand. Details: the `secrets-guard` skill."
             % (mode, ", ".join("{{%s}}" % n for n in names) or "(none yet)", script, script))
         if not os.path.isdir(d):
             guard += " (No .gatekeeper/ folder here: run `%s init` once if you need run/render.)" % script
@@ -1710,6 +1734,8 @@ def main(argv):
         return hook_tool()
     if cmd == "hook-stop":
         return hook_stop()
+    if cmd == "hook-display":
+        return hook_display()
     if cmd == "_autosend" and len(rest) == 2:
         return _autosend(rest[0], rest[1])
     if cmd in ("doctor", "version"):
@@ -1750,10 +1776,22 @@ def main(argv):
             cfg["auto_reveal"] = rest[0] == "on"
             with open(os.path.join(d, CONFIG_FILE), "w") as f:
                 json.dump(cfg, f, indent=2)
-        on = load_config(root).get("auto_reveal") is not False
-        print("Auto-reveal is %s: %s" % ("ON" if on else "OFF", "after each reply that uses placeholders, its "
-              "commands are copied to your clipboard with real values." if on else "use #guard-reveal or "
-              "`vault.py last` when you need real values."))
+        on = load_config(root).get("auto_reveal") is True
+        print("Clipboard auto-copy is %s: %s" % ("ON" if on else "OFF", "after each reply that uses "
+              "placeholders, its commands are copied to your clipboard with real values." if on else
+              "real values are shown in the chat; use #guard-reveal to copy a reply's commands."))
+        return 0
+    if cmd == "showreal":
+        if rest and rest[0] in ("on", "off"):
+            d = ensure_vault_dir(root)
+            cfg = load_config(root)
+            cfg["show_real_values"] = rest[0] == "on"
+            with open(os.path.join(d, CONFIG_FILE), "w") as f:
+                json.dump(cfg, f, indent=2)
+        on = load_config(root).get("show_real_values") is not False
+        print("Real values in chat are %s: %s" % ("ON" if on else "OFF", "Claude's replies show real values "
+              "on your screen (Claude itself still sees placeholders)." if on else "Claude's replies show "
+              "placeholders; use #guard-reveal to see real values."))
         return 0
     if cmd == "status":
         print("Gatekeeper %s for this project (mode: %s)." % ("OFF" if get_mode(root) == "off" else "ON",

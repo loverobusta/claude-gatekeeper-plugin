@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.5.0 (2026-12-02)
+
+- **Real values right in the chat.** A new `MessageDisplay` hook shows you Claude's replies with every vault placeholder replaced by its real value, so commands can be copied straight from the chat. This is display-only: the transcript and Claude's context keep the placeholders, so Claude never sees the values. It needs Claude Code 2.1.152 or later. Switch it with `vault.py showreal on|off`.
+- **The clipboard auto-copy is now off by default**, so step-by-step answers no longer overwrite your clipboard after every reply. Turn it on with `vault.py autoreveal on`. `#guard-reveal` still copies on demand.
+
 ## 1.4.2 (2026-12-02)
 
 - **Fix:** server and database hosts under a well-known public domain were let through, for example `db-prod-01.internal.example.net`. A subdomain now counts as public only if it doesn't look like infrastructure, and `example.com/.org/.net` count as public only by themselves, not their subdomains.

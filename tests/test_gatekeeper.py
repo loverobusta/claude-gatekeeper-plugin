@@ -193,8 +193,7 @@ class GatekeeperTest(unittest.TestCase):
         reply = ("Run this in your console:\n\n```bash\ncurl -s https://{{ENDPOINT}}/v1/health\n"
                  "ssh root@{{SERVER_IP}}\n```\nand tell me the output.")
         r = self.hook("hook-stop", {"transcript_path": self._transcript(reply)})
-        self.assertIn("#guard-reveal", r["systemMessage"])
-        self.assertNotIn("api.grazy.in", r["systemMessage"])
+        self.assertIsNone(r)  # clipboard copy is off by default: nothing to announce
         with open(os.path.join(self.proj, ".gatekeeper", "last-reply.revealed.md")) as f:
             full = f.read()
         self.assertIn("curl -s https://api.grazy.in/v1/health", full)
@@ -261,6 +260,21 @@ class GatekeeperTest(unittest.TestCase):
             self.assertIn(v, vals)
         self.assertNotIn("docs.github.com", vals)
         self.assertEqual(r["decision"], "block")
+    # ------------------------------------------------------- 1.5.0 real values on screen (MessageDisplay)
+    def test_display_hook_shows_real_values(self):
+        self.hook("hook-prompt", {"prompt": "api https://api.grazy.in/v1 on 78.23.42.3"})
+        r = self.hook("hook-display", {"delta": "Run:\n```\ncurl https://{{ENDPOINT}}/v1/health\nssh root@{{SERVER_IP}}\n```\n"})
+        shown = r["hookSpecificOutput"]["displayContent"]
+        self.assertEqual(r["hookSpecificOutput"]["hookEventName"], "MessageDisplay")
+        self.assertIn("curl https://api.grazy.in/v1/health", shown)
+        self.assertIn("ssh root@78.23.42.3", shown)
+        self.assertIsNone(self.hook("hook-display", {"delta": "All tests pass.\n"}))
+        self.assertIsNone(self.hook("hook-display", {"delta": "unknown {{NOT_STORED}}\n"}))
+        self.run_vault(["showreal", "off"])
+        self.assertIsNone(self.hook("hook-display", {"delta": "ssh root@{{SERVER_IP}}\n"}))
+        self.run_vault(["showreal", "on"])
+        self.run_vault(["disable"])
+        self.assertIsNone(self.hook("hook-display", {"delta": "ssh root@{{SERVER_IP}}\n"}))
 
 
 if __name__ == "__main__":
