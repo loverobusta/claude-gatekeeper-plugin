@@ -202,6 +202,37 @@ python3 .gatekeeper/vault.py models          # show
 python3 .gatekeeper/vault.py models reset    # ask again
 ```
 
+## What Gatekeeper runs, stores and sends
+
+**Gatekeeper makes no network requests.** It sends nothing anywhere: no telemetry, no analytics and no downloads. Everything below happens on your own computer.
+
+**What runs.** Three Claude Code hooks call `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/vault.py` (Python standard library only, no packages):
+
+| Hook | What it does |
+|---|---|
+| `SessionStart` | Creates `.gatekeeper/` in the project folder if it's missing (never in your home folder), keeps the project's copy of `vault.py` up to date, and tells Claude the guard status, the placeholder **names** (never values) and the model-routing choice. |
+| `UserPromptSubmit` | Scans each message you send. If it contains a credential, it blocks the message before Claude sees it and stores the value in the local vault. |
+| `PreToolUse` | Denies Claude's tool calls that would read secret files (`.env`, `.gatekeeper/vault.json`, `*.revealed.*`, keys), dump environment variables, or contain a real vault value. |
+
+**What it stores** (in the project, never uploaded):
+
+- `.gatekeeper/vault.json`: the real values you chose to protect, as plain JSON on your disk, git-ignored. Anyone with access to your computer's files can read it, the same as a `.env` file.
+- `.gatekeeper/config.json`, `guard-allow.txt` and `guard-watch.txt`: your settings.
+- `.gatekeeper/guard.log`: the last 200 guard events (time, action, placeholder names; never values), git-ignored.
+- A few lines added to the project's `.gitignore`.
+- Files you ask for: `*.revealed.*` (from `reveal`), `.env` (from `render`) and `.env.template` (from `import`).
+
+**Local programs it uses**, only when needed:
+
+- **Clipboard** (`pbcopy` on macOS, `clip` on Windows, `wl-copy`, `xclip` or `xsel` on Linux): to put the placeholder version of a blocked message on your clipboard.
+- **Pop-up** (`osascript` dialog on macOS, `zenity` on Linux): to ask what to do with a blocked message.
+- **Auto-send on macOS** (`lsappinfo` and `osascript` with System Events): Gatekeeper checks which app is in front. Only if it is your terminal, it presses Ctrl+U (clear the input line), Cmd+V (paste the placeholder message) and Enter. This needs the Accessibility permission you grant in System Settings. Switch it off with `"auto_send": false` in `.gatekeeper/config.json`.
+- **`vault.py run`**: runs the command Claude asks for in your shell, with real values filled in and also set as environment variables. It masks the output again before Claude sees it. The command itself does whatever it says, such as `ssh` or `curl`.
+
+**What Claude and Anthropic see.** Messages the guard blocks are never sent to Claude. Claude sees placeholders such as `{{SERVER_IP}}`. Claude Code keeps its own local transcript files on your computer.
+
+**Removing it.** Uninstall the plugin with `claude plugin uninstall gatekeeper@loverobusta-gatekeeper`, then delete the project's `.gatekeeper/` folder and the Gatekeeper lines in `.gitignore`.
+
 ## Where the protection applies
 
 | Where you use it | Protection |
