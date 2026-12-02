@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.gatekeeper/vault.json
+.gatekeeper/guard.log
+.gatekeeper/.autosend
+*.revealed.*
+.env
+.env.*
+!.env.example
+!.env.template

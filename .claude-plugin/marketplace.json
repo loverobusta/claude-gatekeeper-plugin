@@ -1,0 +1,14 @@
+{
+  "name": "loverobusta-gatekeeper",
+  "description": "Gatekeeper: secrets guard and model routing for Claude Code",
+  "owner": {
+    "name": "loverobusta"
+  },
+  "plugins": [
+    {
+      "name": "gatekeeper",
+      "source": "./",
+      "description": "Keep real credentials away from the AI behind placeholders, and send each task to the right model (Opus research, Sonnet build, Haiku quick)."
+    }
+  ]
+}

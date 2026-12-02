@@ -1,0 +1,118 @@
+"""Run: python3 -m unittest discover -s tests -v"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+VAULT = os.path.join(ROOT, "scripts", "vault.py")
+
+
+class GatekeeperTest(unittest.TestCase):
+    def setUp(self):
+        self.proj = tempfile.mkdtemp(prefix="gk-proj-")
+        self.env = dict(os.environ)
+        for k in ("CLAUDE_PROJECT_DIR", "GATEKEEPER_TEST_CHOICE"):
+            self.env.pop(k, None)
+        self.env.update({"GATEKEEPER_NO_DIALOG": "1", "GATEKEEPER_NO_AUTOSEND": "1"})
+
+    def run_vault(self, args, stdin=None, env=None):
+        p = subprocess.run([sys.executable, VAULT] + args, input=stdin, capture_output=True, text=True,
+                           cwd=self.proj, env=env or self.env)
+        return p.returncode, p.stdout, p.stderr
+
+    def hook(self, name, payload, env=None):
+        payload.setdefault("cwd", self.proj)
+        rc, out, err = self.run_vault([name], json.dumps(payload), env)
+        self.assertEqual(rc, 0, err)
+        return json.loads(out) if out.strip() else None
+
+    # ---------------------------------------------------------------- guard
+    def test_prompt_with_ip_is_blocked(self):
+        r = self.hook("hook-prompt", {"prompt": "server ip - 78.23.42.3 is down, check nginx"})
+        self.assertEqual(r["decision"], "block")
+        self.assertIn("{{SERVER_IP}}", r["reason"])
+        self.assertIn("server ip - {{SERVER_IP}} is down", r["reason"])
+        with open(os.path.join(self.proj, ".gatekeeper", "vault.json")) as f:
+            self.assertEqual(json.load(f)["SERVER_IP"], "78.23.42.3")
+
+    def test_manual_mode_and_off_mode(self):
+        self.run_vault(["init"])
+        self.run_vault(["mode", "manual"])
+        r = self.hook("hook-prompt", {"prompt": "DB_PASSWORD=hunter22x please fix login"})
+        self.assertEqual(r["decision"], "block")
+        self.assertIn("{{DB_PASSWORD}}", r["reason"])
+        self.run_vault(["mode", "off"])
+        r = self.hook("hook-prompt", {"prompt": "DB_PASSWORD=hunter22x please fix login"})
+        self.assertIn("OFF", r["systemMessage"])
+
+    def test_placeholders_pass_with_context(self):
+        self.hook("hook-prompt", {"prompt": "ip 78.23.42.3"})
+        r = self.hook("hook-prompt", {"prompt": "ssh into {{SERVER_IP}} and check logs"})
+        self.assertIn("additionalContext", r["hookSpecificOutput"])
+
+    def test_tool_denials(self):
+        self.hook("hook-prompt", {"prompt": "ip 78.23.42.3"})
+
+        def dec(tool, ti):
+            r = self.hook("hook-tool", {"tool_name": tool, "tool_input": ti})
+            return None if r is None else r["hookSpecificOutput"]["permissionDecision"]
+        self.assertEqual(dec("Read", {"file_path": os.path.join(self.proj, ".env")}), "deny")
+        self.assertEqual(dec("Read", {"file_path": os.path.join(self.proj, ".gatekeeper/vault.json")}), "deny")
+        self.assertIsNone(dec("Read", {"file_path": os.path.join(self.proj, ".env.example")}))
+        self.assertEqual(dec("Bash", {"command": "cat .env"}), "deny")
+        self.assertEqual(dec("Bash", {"command": "printenv"}), "deny")
+        self.assertEqual(dec("Bash", {"command": "ssh root@78.23.42.3"}), "deny")
+        self.assertEqual(dec("Bash", {"command": "python3 .gatekeeper/vault.py reveal x.md"}), "deny")
+        self.assertIsNone(dec("Bash", {"command": 'python3 .gatekeeper/vault.py run -- "echo {{SERVER_IP}}"'}))
+        self.assertIsNone(dec("Bash", {"command": "python3 .gatekeeper/vault.py models set mode=auto"}))
+        self.assertIsNone(dec("Bash", {"command": "npm test"}))
+
+    def test_run_masks_output(self):
+        self.hook("hook-prompt", {"prompt": "ip 78.23.42.3"})
+        rc, out, err = self.run_vault(["run", "--", "echo connecting to {{SERVER_IP}}; echo $SERVER_IP"])
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("78.23.42.3", out)
+        self.assertEqual(out.count("{{SERVER_IP}}"), 2)
+
+    # -------------------------------------------------------------- routing
+    def test_models_set_show_reset(self):
+        rc, out, _ = self.run_vault(["models"])
+        self.assertIn("not set up", out)
+        rc, out, err = self.run_vault(["models", "set", "research=opus", "build=sonnet", "quick=haiku", "mode=suggest"])
+        self.assertEqual(rc, 0, err)
+        with open(os.path.join(self.proj, ".gatekeeper", "config.json")) as f:
+            cfg = json.load(f)
+        self.assertEqual(cfg["models"], {"research": "opus", "execute": "sonnet", "quick": "haiku", "mode": "suggest"})
+        self.assertIn("mode", cfg)  # guard settings kept in the same file
+        self.assertEqual(self.run_vault(["models", "set", "mode=turbo"])[0], 2)
+        self.run_vault(["models", "reset"])
+        self.assertIn("not set up", self.run_vault(["models"])[1])
+
+    def test_session_start_context(self):
+        r = self.hook("hook-session", {"source": "startup"})
+        ctx = r["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("Secrets guard is ON", ctx)
+        self.assertIn("not set up", ctx)
+        self.assertIn("init", ctx)
+        self.hook("hook-prompt", {"prompt": "ip 78.23.42.3"})
+        self.run_vault(["models", "set", "mode=auto"])
+        ctx = self.hook("hook-session", {"source": "startup"})["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("gatekeeper:researcher with model=opus", ctx)
+        self.assertIn("{{SERVER_IP}}", ctx)
+        self.assertNotIn("78.23.42.3", ctx)
+
+    def test_session_refreshes_project_copy(self):
+        self.run_vault(["init"])
+        copy = os.path.join(self.proj, ".gatekeeper", "vault.py")
+        with open(copy, "w") as f:
+            f.write("# old version\n")
+        self.hook("hook-session", {"source": "startup"})
+        with open(copy) as f, open(VAULT) as g:
+            self.assertEqual(f.read(), g.read())
+
+
+if __name__ == "__main__":
+    unittest.main()

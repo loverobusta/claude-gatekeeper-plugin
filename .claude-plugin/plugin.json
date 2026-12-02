@@ -1,0 +1,21 @@
+{
+  "name": "gatekeeper",
+  "description": "Secrets guard and model routing for Claude Code. Real IPs, DB endpoints, .env values and API keys stay behind placeholders like {{SERVER_IP}}, swapped in only when a command runs and masked again in the output. Each task goes to the right model: Opus for research, Sonnet for building, Haiku for quick questions.",
+  "version": "1.0.0",
+  "author": {
+    "name": "loverobusta"
+  },
+  "homepage": "https://github.com/loverobusta/gatekeeper-plugin",
+  "repository": "https://github.com/loverobusta/gatekeeper-plugin",
+  "license": "MIT",
+  "keywords": [
+    "secrets",
+    "security",
+    "credentials",
+    "guardrail",
+    "model-routing",
+    "opus",
+    "sonnet",
+    "haiku"
+  ]
+}
