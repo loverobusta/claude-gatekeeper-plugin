@@ -275,6 +275,40 @@ class GatekeeperTest(unittest.TestCase):
         self.assertIn("delta.cxsefv", self.hook("hook-display", dict(shown))["hookSpecificOutput"]["displayContent"])
         self.assertIsNone(self.hook("hook-prompt", {"prompt": "fix the failing login test"}))
 
+    def test_labelled_hosts_under_public_domains_are_caught(self):
+        for text in ("my db is freshy.aojsdjbsdchsdc.eu-west-1.amazon.com add it to the env",
+                     "server is app.internalx.amazon.com",
+                     "visit https://freshy.abc.eu-west-1.amazon.com/health"):
+            r = self.hook("hook-prompt", {"prompt": text})
+            self.assertEqual(r["decision"], "block", text)
+        for text in ("see https://docs.aws.amazon.com/rds/latest/ug", "db is www.mongodb.com docs",
+                     "open console.aws.amazon.com"):
+            self.assertIsNone(self.hook("hook-prompt", {"prompt": text}), text)
+
+    def test_envset_writes_env_without_showing_values(self):
+        self.hook("hook-prompt", {"prompt": "my db is freshy.aojsdjbsdchsdc.eu-west-1.amazon.com"})
+        with open(os.path.join(self.proj, ".env"), "w") as f:
+            f.write("PORT=5000\nMONGODB_URI=mongodb://localhost:27017/app\n")
+        rc, out, err = self.run_vault(["envset", "MONGODB_URI", "mongodb://{{DB_HOST}}:27017/app"])
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("freshy", out)
+        with open(os.path.join(self.proj, ".env")) as f:
+            self.assertEqual(f.read(), "PORT=5000\nMONGODB_URI=mongodb://freshy.aojsdjbsdchsdc.eu-west-1.amazon.com:27017/app\n")
+        self.assertEqual(self.run_vault(["envset", "X", "{{NOPE}}"])[0], 2)
+        self.assertEqual(self.run_vault(["envset", "X", "y", "../.env"])[0], 2)
+        cmd = "python3 .gatekeeper/vault.py envset MONGODB_URI 'mongodb://{{DB_HOST}}:27017/app'"
+        self.assertIsNone(self.hook("hook-tool", {"tool_name": "Bash", "tool_input": {"command": cmd}}))
+        r = self.hook("hook-tool", {"tool_name": "Bash", "tool_input": {"command": "cat .env"}})
+        self.assertEqual(r["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_common_dev_text_is_not_flagged_but_ipv6_is(self):
+        for text in ("run it on localhost:3000 and 127.0.0.1", "mail admin@gmail.com", "needs version 1.2.3.4 of the lib",
+                     "at 12:30:45 today", "std::vector<int> and fe80::1"):
+            self.assertIsNone(self.hook("hook-prompt", {"prompt": text}), text)
+        r = self.hook("hook-prompt", {"prompt": "vm ip: 2401:4900:1c2a::5"})
+        self.assertEqual(r["decision"], "block")
+        self.assertNotIn("2401:4900", r["reason"].split("Copy this message")[-1])
+
 
 if __name__ == "__main__":
     unittest.main()

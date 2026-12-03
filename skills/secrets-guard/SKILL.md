@@ -16,7 +16,7 @@ You see credentials only as placeholders (`{{SERVER_IP}}`, `{{DB_HOST}}`, `{{END
 4. **Run commands that need secrets** through the runner. Output comes back masked:
    `python3 .gatekeeper/vault.py run -- "ssh deploy@{{SERVER_IP}} 'systemctl status app'"`
    Values are also exported as env vars: use `"$DB_PASSWORD"` for values with quotes or `$`.
-5. **Config files:** edit a template with placeholders, then `python3 .gatekeeper/vault.py render .env.template .env`. For an existing `.env`, `python3 .gatekeeper/vault.py import .env` writes `.env.template`.
+5. **Config files:** to set one value in `.env`: `python3 .gatekeeper/vault.py envset MONGODB_URI 'mongodb://{{DB_HOST}}:27017/app'`. For more, edit a template with placeholders, then `python3 .gatekeeper/vault.py render .env.template .env`. For an existing `.env`, `python3 .gatekeeper/vault.py import .env` writes `.env.template`.
 6. **If a real value appears anyway:** don't repeat it, use a placeholder from then on, and tell the user once that the AI saw it (suggest `set`, and rotating it if it's a password, token or key). If it landed in a file, run `python3 .gatekeeper/vault.py mask FILE`.
 7. **If the user asks to see a real value** ("what's the DB host?"): don't look it up. Answer with the placeholder and say that real values are never shown to you. They see them with `#guard-reveal`, or by running `python3 .gatekeeper/vault.py list` in their own terminal. For that reply the screen shows placeholders too.
 8. Before finishing a doc or config, run `python3 .gatekeeper/vault.py scan FILE` and fix what it reports.

@@ -23,6 +23,7 @@ User commands (run these in your own terminal):
 Agent-safe commands (output never contains real values):
   python3 .gatekeeper/vault.py run -- "<command using {{NAME}} or $NAME>"
   python3 .gatekeeper/vault.py render TEMPLATE OUT    fill {{NAME}} placeholders into OUT
+  python3 .gatekeeper/vault.py envset KEY VALUE [.env]  set KEY in .env; VALUE may use {{NAME}}
   python3 .gatekeeper/vault.py import FILE            move a dotenv file's values into the
                                                vault and write FILE.template
   python3 .gatekeeper/vault.py mask FILE              replace leaked real values in FILE
@@ -309,6 +310,7 @@ def mask(text, vault):
 PRIVATE_IP = re.compile(
     r"^(10\.|127\.|0\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|255\.)"
 )
+IPV6 = re.compile(r"(?<![\w:.])([0-9a-fA-F]{0,4}(?::[0-9a-fA-F]{0,4}){2,7})(?![\w:.])")
 IPV4 = re.compile(r"(?<![\w.])(\d{1,3}(?:\.\d{1,3}){3})(?::\d{2,5})?(?![\w.]*\d)")
 CRED_URI = re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/@'\"]+:[^\s@'\"]+@[^\s'\"<>]+")
 DB_HOST = re.compile(
@@ -339,6 +341,9 @@ FILE_EXTENSIONS = {"ts", "tsx", "js", "jsx", "mjs", "cjs", "json", "py", "md", "
 DB_PORTS = {"5432", "3306", "27017", "6379", "1433", "1521", "9200", "5672", "9042", "26257", "11211"}
 
 
+CLOUD_REGION = re.compile(r"(?:us|eu|ap|sa|ca|me|af|il|mx|cn)(?:-gov)?-[a-z]+-\d")
+
+
 def classify_host(host, port=None):
     """Return "DB_HOST" / "SERVER_HOST" for hostnames that look like private infrastructure, else None."""
     h = host.lower().rstrip(".")
@@ -355,6 +360,9 @@ def classify_host(host, port=None):
     if parts & INFRA_WORDS:
         return "SERVER_HOST"
     if any(h == suf or h.endswith("." + suf) for suf in INFRA_SUFFIXES) and left:
+        return "SERVER_HOST"
+    # Cloud region labels (eu-west-1, us-east-2, ap-south-1) mean a provisioned endpoint, not a public site.
+    if any(CLOUD_REGION.fullmatch(l) for l in left):
         return "SERVER_HOST"
     # Random-looking IDs typical of cloud endpoints, e.g. "jheuhdhu37" in abc.jheuhdhu37.region.host.com
     if len(labels) >= 4 and any(len(l) >= 8 and sum(c.isdigit() for c in l) >= 2 and
@@ -410,12 +418,26 @@ PUBLIC_DOMAINS = {
     "ubuntu.com", "letsencrypt.org", "asp.net", "digitalocean.com", "heroku.com", "render.com", "supabase.com",
     "stripe.com", "twilio.com", "sentry.io", "x.com", "twitter.com", "linkedin.com", "facebook.com",
     "instagram.com", "whatsapp.com", "aws.amazon.com", "amazon.com", "azure.com", "postgresql.org",
+    "gmail.com", "outlook.com", "hotmail.com", "yahoo.com", "icloud.com", "proton.me", "protonmail.com",
     "mysql.com", "mongodb.com", "redis.io", "nginx.org", "nginx.com", "kubernetes.io", "golang.org", "go.dev",
     "rust-lang.org", "php.net", "ruby-lang.org", "java.com", "oracle.com", "jetbrains.com", "figma.com",
 }
 
 
 EXACT_ONLY_PUBLIC = {"example.com", "example.org", "example.net"}
+PUBLIC_SITE_LABELS = {"www", "docs", "doc", "console", "status", "help", "support", "signin", "developer",
+                      "developers", "blog", "community", "download", "downloads", "learn", "registry"}
+
+
+def is_public_site(host):
+    """The bare public site (github.com) or its well-known front-end (www., docs., console.), nothing deeper."""
+    h = _host_of(host)
+    for d in PUBLIC_DOMAINS:
+        if h == d:
+            return True
+        if h.endswith("." + d) and h[: -len(d) - 1] in PUBLIC_SITE_LABELS and d not in EXACT_ONLY_PUBLIC:
+            return True
+    return False
 
 
 def is_public_domain(host):
@@ -479,7 +501,7 @@ SECRET_KEY_NAMES = re.compile(
     r"DSN|DATABASE_URL|DB_URL|CONNECTION_STRING|DB_HOST|DB_USER|HOST|SERVER_IP|IP_ADDRESS|ENDPOINT)",
     re.I,
 )
-KV_LINE = re.compile(r"(?m)^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*[=:]\s*(.+?)\s*$")
+KV_LINE = re.compile(r"(?m)^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|:\s)\s*(.+?)\s*$")
 KV_INLINE = re.compile(r"(?:^|(?<=[\s,;(]))([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s,;)]+)")
 HARMLESS_VALUES = {"", "true", "false", "null", "none", "localhost", "127.0.0.1", "0.0.0.0",
                    "changeme", "xxx", "your_value_here", "example"}
@@ -522,13 +544,16 @@ def detect(text, vault=None, allow=frozenset(), watch=(), protect=None):
         h = _host_of(v)
         return bool(watch) and any(w in h for w in watch)
 
-    def add(name, value, hostish=False):
+    def add(name, value, hostish=False, explicit=False):
         value = _clean_value(value)
         if (not value or value in seen or value.lower() in HARMLESS_VALUES
                 or _is_placeholder(value) or is_allowed(value, allow)):
             return
-        if hostish and not p.get("public_domains") and is_public_domain(value) and not watched(value):
-            return
+        if hostish and not p.get("public_domains") and not watched(value):
+            # Said to be a db/server/host ("my db is x.y.com"): only the bare public site itself is exempt,
+            # so a subdomain under amazon.com, azure.com and the like is still caught.
+            if is_public_site(value) if explicit else (is_public_site(value) or is_public_domain(value)):
+                return
         seen.add(value)
         found.append((name, value))
 
@@ -563,7 +588,7 @@ def detect(text, vault=None, allow=frozenset(), watch=(), protect=None):
             is_db = bool(re.search(r"(?i)\b(db|database|rds|redis|mongo|mysql|postgres)", m.group(0)))
             if (p["rds"] if is_db else p["endpoints"]) or watched(host):
                 name = ("RDS_ENDPOINT" if ".rds.amazonaws.com" in host.lower() else "DB_HOST") if is_db else "SERVER_HOST"
-                add(name, m.group(0)[m.start(1) - m.start():], hostish=True)
+                add(name, m.group(0)[m.start(1) - m.start():], hostish=True, explicit=True)
     for m in URL_HOST.finditer(text):
         host, port = m.group(1), m.group(2)
         if re.fullmatch(r"[\d.]+", host):
@@ -592,6 +617,8 @@ def detect(text, vault=None, allow=frozenset(), watch=(), protect=None):
             add("DOMAIN", m.group(0), hostish=True)
     for m in IPV4.finditer(text):
         ip = m.group(1)
+        if re.search(r"(?i)\b(?:v|ver|version|release|rev)\s*$", text[max(0, m.start(1) - 9):m.start(1)]):
+            continue  # "version 1.2.3.4" is a version number
         if re.match(r"^(127\.|0\.|255\.|169\.254\.)", ip):
             continue
         if PRIVATE_IP.match(ip):
@@ -599,6 +626,24 @@ def detect(text, vault=None, allow=frozenset(), watch=(), protect=None):
                 add("PRIVATE_IP", ip)
         elif p["ips"]:
             add("SERVER_IP", ip)
+    if p["ips"]:
+        for m in IPV6.finditer(text):
+            v = m.group(1)
+            try:
+                ip = ipaddress.ip_address(v)
+            except ValueError:
+                continue
+            if (not ip.is_global and not ip.is_private) or ip.is_loopback or ip.is_link_local or ip.is_unspecified:
+                continue
+            if sum(1 for g in v.split(":") if g) < 3 and "::" not in v:
+                continue
+            if sum(1 for g in v.split(":") if g) < 2 or v.count(":") < 3:
+                continue  # too short to be an address ("a::b", "12:30")
+            if ip.is_private:
+                if p["private_ips"]:
+                    add("PRIVATE_IP", v)
+            else:
+                add("SERVER_IP", v)
     # Drop values that only ever appear inside a longer finding (an IP inside a URL, etc.).
     keep = []
     for n, v in found:
@@ -1392,7 +1437,7 @@ def hook_tool():
     tool = data.get("tool_name") or ""
     ti = data.get("tool_input") or {}
     advice = ("Secrets guard: off-limits (holds real credentials). Use {{NAME}} placeholders with "
-              "`python3 .gatekeeper/vault.py run -- \"...\"` or `render TEMPLATE OUT`; for a .env, `import .env`.")
+              "`python3 .gatekeeper/vault.py run -- \"...\"` or `render TEMPLATE OUT`; to change a .env, `envset KEY 'value with {{NAME}}'`; to protect one, `import .env`.")
     if tool in ("Read", "Edit", "Write", "MultiEdit", "NotebookEdit"):
         path = ti.get("file_path") or ti.get("notebook_path") or ""
         if path and is_protected_path(path):
@@ -1406,7 +1451,7 @@ def hook_tool():
                 return _deny(advice)
     elif tool == "Bash":
         cmd = ti.get("command") or ""
-        uses_vault = re.search(r"vault\.py\s+(run|render|import|mask|scan|list|init|doctor)\b", cmd)
+        uses_vault = re.search(r"vault\.py\s+(run|render|import|envset|mask|scan|list|init|doctor)\b", cmd)
         if uses_vault:
             inner = cmd.split("run", 1)[1] if uses_vault.group(1) == "run" else ""
             if inner and (BASH_PROTECTED.search(inner) or BASH_ENV_DUMP.search(inner)):
@@ -1579,6 +1624,41 @@ def cmd_render(root, template, out, quiet_name=None):
     os.chmod(out, 0o600)
     n = len(PLACEHOLDER_RE.findall(text))
     print("Wrote %s (%d placeholder(s) filled). Contents not shown." % (quiet_name or out, n))
+    return 0
+
+
+def cmd_envset(root, key, value, fname=".env"):
+    """Set KEY=VALUE in a .env file, filling {{NAME}} placeholders from the vault. Prints no values."""
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+        print("Not a valid variable name: %s" % key, file=sys.stderr)
+        return 2
+    base = os.path.basename(fname)
+    if not base.startswith(".env") or os.path.dirname(fname) not in ("", "."):
+        print("envset only writes .env files in the project root (.env, .env.local, ...).", file=sys.stderr)
+        return 2
+    filled, missing = substitute(value, load_vault(root))
+    if missing:
+        print("Not in vault: %s" % ", ".join(sorted(set(missing))), file=sys.stderr)
+        return 2
+    path = os.path.join(root, base)
+    try:
+        with open(path) as f:
+            lines = f.read().split("\n")
+    except OSError:
+        lines = []
+    if lines and lines[-1] == "":
+        lines.pop()
+    new_line = "%s=%s" % (key, filled)
+    for i, line in enumerate(lines):
+        if re.match(r"\s*(?:export\s+)?%s\s*=" % re.escape(key), line):
+            lines[i] = new_line
+            break
+    else:
+        lines.append(new_line)
+    with open(path, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    os.chmod(path, 0o600)
+    print("Set %s in %s (%d placeholder(s) filled). Value not shown." % (key, base, len(PLACEHOLDER_RE.findall(value))))
     return 0
 
 
@@ -1760,6 +1840,8 @@ def main(argv):
         return cmd_remove(root, rest[0])
     if cmd == "run":
         return cmd_run(root, rest)
+    if cmd == "envset" and len(rest) in (2, 3):
+        return cmd_envset(root, *rest)
     if cmd == "render" and len(rest) == 2:
         return cmd_render(root, rest[0], rest[1])
     if cmd == "reveal" and len(rest) == 1:

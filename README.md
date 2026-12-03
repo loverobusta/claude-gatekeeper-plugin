@@ -189,6 +189,7 @@ Run these in your own terminal, inside your project:
 python3 .gatekeeper/vault.py set DB_HOST        # store a secret (typed hidden)
 python3 .gatekeeper/vault.py list               # names only, never values
 python3 .gatekeeper/vault.py import .env        # move an existing .env into the vault → .env.template
+python3 .gatekeeper/vault.py envset MONGODB_URI 'mongodb://{{DB_HOST}}:27017/app'   # set one .env value from placeholders
 python3 .gatekeeper/vault.py reveal notes.md    # notes.revealed.md with real values, for your eyes
 python3 .gatekeeper/vault.py remove DB_HOST
 python3 .gatekeeper/vault.py mode auto          # ask | auto | manual | off

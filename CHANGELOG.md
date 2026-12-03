@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.0.3 (2026-12-03)
+
+Found by testing with fake credentials in a live session.
+
+- **Fixed a leak.** A host you labelled as a database or server, such as `my db is x.y.eu-west-1.amazon.com`, slipped through when it sat under a well-known public domain (`amazon.com`, `azure.com`, ...). Now only the bare public site and its front doors (`www.`, `docs.`, `console.`) are exempt; any other subdomain you label as a db/server/host is caught. Hosts with a cloud region label (`eu-west-1`, `us-east-2`) count as endpoints anywhere.
+- **`vault.py envset KEY VALUE [.env]`.** Claude can now change one value in `.env` with placeholders (`envset MONGODB_URI 'mongodb://{{DB_HOST}}:27017/app'`) instead of being blocked. Nothing real is printed, and only `.env*` files in the project root are written.
+- **Fewer false alarms:** `localhost:3000` is no longer read as a key/value secret, `admin@gmail.com` and other public mail providers pass, `docs.aws.amazon.com` passes, and `version 1.2.3.4` isn't an IP.
+- **IPv6 addresses** (`2401:4900:1c2a::5`) are now caught.
+
 ## 2.0.2 (2026-12-03)
 
 - **Asking for a value no longer exposes it.** When you ask Claude to show, tell or print a real value (a host, IP, password, `{{NAME}}`), Claude is told not to look it up in the vault and to answer with the placeholder only. For that one reply the on-screen swap is held off, so replies show placeholders; see real values with `#guard-reveal` or `vault.py list` in your terminal. Normal replies still show real values on screen as before (`showreal`).
