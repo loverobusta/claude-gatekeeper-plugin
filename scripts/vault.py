@@ -1242,7 +1242,7 @@ def copy_to_clipboard(text):
     return False
 
 
-RELEASE = "2.5.0"  # keep equal to .claude-plugin/plugin.json (a test checks it)
+RELEASE = "2.5.1"  # keep equal to .claude-plugin/plugin.json (a test checks it)
 
 
 def _plugin_version():

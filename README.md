@@ -266,22 +266,21 @@ If a value isn't secret, start a message with `#guard-allow VALUE` (or run `vaul
 
 The guard keeps new secrets out of the conversation, but a password or database host already written into `src/db.ts` or `docker-compose.yml` is readable by Claude like any other code. Two commands clean that up without Claude ever seeing the values:
 
-**`/gatekeeper:scan`** (or `/gatekeeper:scan src/`) lists the files that contain credentials and what kind each is. Values are never shown.
+**`/gatekeeper:scan`** (or `/gatekeeper:scan src/`, or just ask Claude to scan for exposed credentials) lists the files that contain credentials and what kind each is. Values are never shown.
 
 ```
 docker-compose.yml: DB_HOST x1
 src/db.ts: DB_PASSWORD x1, RDS_ENDPOINT x1
 ```
 
-**`/gatekeeper:mask`** (or `/gatekeeper:mask src/db.ts`) then:
+**`/gatekeeper:mask`** (or `/gatekeeper:mask src/db.ts`, or just say "mask" after a scan) then, automatically:
 
-1. shows a preview of which values would become which placeholders, and asks you to confirm (you can leave some out);
-2. moves each value into the vault and replaces it in the file with its placeholder:
+1. moves each value into the vault and replaces it in the file with its placeholder (no `set` commands to run; say "mask everything except DB_HOST" to leave one out):
    ```ts
    const DB_PASSWORD = "{{DB_PASSWORD}}";                           // was the real password
    const client = new Client({ host: "{{RDS_ENDPOINT}}", ... });   // was the real RDS host
    ```
-3. offers to make the code work again: it changes `"{{DB_PASSWORD}}"` to `process.env.DB_PASSWORD` (or the equivalent in your language) and puts the real value into `.env` with `vault.py envset`, still without seeing it.
+2. offers to make the code work again: it changes `"{{DB_PASSWORD}}"` to `process.env.DB_PASSWORD` (or the equivalent in your language) and puts the real value into `.env` with `vault.py envset`, still without seeing it.
 
 The originals are kept in `.gatekeeper/backups/`, hidden from Claude. To undo, run `python3 .gatekeeper/vault.py unmask FILE` in your terminal. `.env` and files written by `render` are never masked, because they hold real values on purpose.
 

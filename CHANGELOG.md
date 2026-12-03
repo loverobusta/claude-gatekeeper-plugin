@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.5.1 (2026-12-03)
+
+- `/gatekeeper:mask` masks right away, with no confirmation step and no manual `set` commands; originals stay in `.gatekeeper/backups/` for `unmask`.
+- Saying "scan" or "mask" in plain words now runs the same commands, not only the slash commands.
+- If a project still has a pre-2.5.0 copy of the helper, the commands say to update instead of asking you to store values by hand.
+
 ## 2.5.0 (2026-12-03)
 
 - **`/gatekeeper:scan`** finds credentials hard-coded in ordinary project files (which Claude can read) and lists them by file and kind, never by value. Dependency and build folders and secret files are skipped.

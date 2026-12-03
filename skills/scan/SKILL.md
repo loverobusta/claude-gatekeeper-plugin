@@ -1,8 +1,7 @@
 ---
 name: scan
-description: Scan the project for credentials hard-coded in ordinary files (IPs, database hosts, passwords, API keys) without showing their values. Run as /gatekeeper:scan, optionally with a file or folder.
+description: Scan the project for credentials hard-coded in ordinary files (IPs, database hosts, passwords, API keys) without showing their values. Use when the user asks to scan or check the project for exposed or hard-coded credentials or secrets, or runs /gatekeeper:scan.
 argument-hint: "[file or folder]"
-disable-model-invocation: true
 ---
 
 The user ran `/gatekeeper:scan` to find credentials exposed in the project's ordinary files. Those files are readable by Claude, unlike `.env`, so anything found there can reach the model.
@@ -14,5 +13,5 @@ Target: `$ARGUMENTS` if given, otherwise `.` (the whole project).
 3. Reply briefly:
    - If nothing was found: "✅ No hard-coded credentials found in <target>." and stop.
    - Otherwise: "⚠️ Found credentials in N file(s):" then a short list, one line per file: `path`: kinds in plain words (for example "database password, RDS endpoint").
-   - Then: "Run /gatekeeper:mask to move them into the vault and leave placeholders. If these files were ever committed to git, the values are also in the history: rotate those credentials."
+   - Then: "Say **mask** (or run /gatekeeper:mask) and I'll move them into the vault and leave placeholders automatically. If these files were ever committed to git, the values are also in the history: rotate those credentials."
 4. Note in one line that dependency and build folders (node_modules, dist, build, .git, vendor) and secret files like `.env` are skipped on purpose.
