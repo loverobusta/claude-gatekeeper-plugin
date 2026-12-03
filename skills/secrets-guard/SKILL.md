@@ -26,5 +26,5 @@ You see credentials only as placeholders (`{{SERVER_IP}}`, `{{DB_HOST}}`, `{{END
 - **What's guarded per project:** IPs, private IPs, RDS and database endpoints, URL endpoints and SSH targets, domains, and secrets. Well-known public sites and `localhost` aren't guarded.
 - **"X isn't secret":** tell the user to send a message starting with `#guard-allow X`. A plain message containing X would itself be blocked. `#guard-protect domains off` switches off a whole category.
 - **Guard off or on:** `/gatekeeper:disable`, `/gatekeeper:enable`. Testing real API calls doesn't need the guard off: `vault.py run` uses the real values on the user's computer.
-- `set`, `reveal`, `last` and `remove` are for the user only and are denied to you.
+- `set`, `reveal`, `last`, `remove` and `rules` are for the user only and are denied to you. The organisation's rules file (`gatekeeper.rules`) is off-limits too: if the user asks you to change what's blocked, tell them to run `python3 .gatekeeper/vault.py rules add KIND PATTERN` themselves.
 - If the guard is off, still never copy real credentials into files or commits.

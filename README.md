@@ -125,9 +125,55 @@ Everything below is on by default, separately for each project:
 | `rds` | RDS and other database endpoints: `x.c9.ap-south-1.rds.amazonaws.com`, `cluster0.xyz.mongodb.net`, Azure, Supabase, Neon, PlanetScale, Upstash and others, `db.yourcompany.com`, anything on a database port (`:5432`) | `{{RDS_ENDPOINT}}` / `{{DB_HOST}}` |
 | `endpoints` | The host in any URL (`https://api.yourapp.in/v1/orders` → `https://{{ENDPOINT}}/v1/orders`; the path stays visible for debugging), SSH targets (`root@prod.yourapp.in`) | `{{ENDPOINT}}` / `{{SERVER_HOST}}` |
 | `domains` | Any other domain name: `yourcompany.com`, `staging.yourapp.in` | `{{DOMAIN}}` |
+| `aws_ids` | AWS account IDs in ARNs (`arn:aws:iam::123456789012:role/x`), ECR registries and after "account id" | `{{AWS_ACCOUNT_ID}}` |
 | `secrets` | Passwords, `KEY=value` secrets, connection strings with passwords, API tokens (OpenAI, Anthropic, AWS, GitHub, GitLab, Slack, Google, Stripe, JWTs), private keys | `{{DB_PASSWORD}}`, `{{OPENAI_API_KEY}}`… |
 
 These are never gatekept: `localhost` and `127.0.0.1`, file names like `README.md` or `vault.py`, code like `req.body`, email addresses, and well-known public sites (github.com, npmjs.com, google.com, nextjs.org, stackoverflow.com and similar). Anything already stored in your vault is always caught.
+
+### Your organisation's rules file
+
+Put everything your organisation treats as secret in **one plain-text file**: RDS and Redis hosts, load balancers (ALB), server IPs, AWS account IDs, internal domains and names. Create it once:
+
+```bash
+python3 .gatekeeper/vault.py rules init            # creates gatekeeper.rules in the project (commit it for your team)
+python3 .gatekeeper/vault.py rules init --user     # or ~/.gatekeeper/rules.txt, used in all your projects
+```
+
+One rule per line, `kind: pattern`, `*` matches anything, `#` starts a comment:
+
+```
+rds: *.rds.amazonaws.com
+rds: *.proxy-*.amazonaws.com
+redis: *.cache.amazonaws.com
+alb: *.elb.amazonaws.com
+ip: 203.0.113.0/24
+ip: 10.20.0.0/16
+aws_account: 123456789012
+aws_account: any
+domain: yourcompany.in
+name: yourco-prod-*
+text: Project-Falcon
+regex: \bFAL-[0-9]{6}\b
+```
+
+| Kind | Pattern means | Becomes |
+|---|---|---|
+| `domain` | a domain and all its subdomains | `{{INTERNAL_DOMAIN}}` |
+| `host`, `endpoint` | a host pattern | `{{SERVER_HOST}}`, `{{ENDPOINT}}` |
+| `rds`, `redis`, `alb` | a database, cache or load-balancer host pattern | `{{RDS_ENDPOINT}}`, `{{REDIS_HOST}}`, `{{ALB_HOST}}` |
+| `ip` | an IP address or CIDR range | `{{SERVER_IP}}` / `{{PRIVATE_IP}}` |
+| `aws_account` | a 12-digit account ID, or `any` | `{{AWS_ACCOUNT_ID}}` |
+| `name` | an internal name pattern (cluster, bucket, project) | `{{INTERNAL_NAME}}` |
+| `text`, `regex` | an exact phrase, or a regular expression | `{{SECRET_TEXT}}`, `{{SECRET_MATCH}}` |
+
+```bash
+python3 .gatekeeper/vault.py rules add domain yourcompany.in      # add a rule
+python3 .gatekeeper/vault.py rules check                          # validate the file
+python3 .gatekeeper/vault.py rules test "ssh deploy@10.20.1.5"    # see what would be blocked
+python3 .gatekeeper/vault.py rules                                # show the rules in use
+```
+
+Files that exist are merged: `gatekeeper.rules` in the project, `.gatekeeper/guard-rules.txt` (local), `~/.gatekeeper/rules.txt` (all projects) and any file named in `GATEKEEPER_RULES`. Claude cannot read, edit or list these files. Your allow list (`#guard-allow`) still wins over a rule. A rule is checked on your messages and by `vault.py scan`.
 
 ### Un-gatekeep a domain, endpoint or IP
 
@@ -165,7 +211,7 @@ The list lives in `.gatekeeper/guard-allow.txt`, one value per line, so you can 
 #guard-protect                       ← shows what's on and off
 ```
 
-Or from your terminal: `python3 .gatekeeper/vault.py protect domains off`. The categories are `ips`, `private_ips`, `rds`, `endpoints`, `domains`, `secrets` and `public_domains`. Turning `public_domains` **on** gatekeeps github.com and similar sites too.
+Or from your terminal: `python3 .gatekeeper/vault.py protect domains off`. The categories are `ips`, `private_ips`, `rds`, `endpoints`, `domains`, `secrets`, `aws_ids` and `public_domains`. Turning `public_domains` **on** gatekeeps github.com and similar sites too.
 
 To always gatekeep your own private domains, even inside URLs or when `domains` is off, list them in `.gatekeeper/guard-watch.txt`.
 

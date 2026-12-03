@@ -42,6 +42,14 @@ Seeing Claude's output with real values (or type #guard-reveal in Claude Code):
   python3 .gatekeeper/vault.py autoreveal [on|off]    also copy each reply's commands to the clipboard
                                                with real values (off by default)
 
+Your organisation's rules (RDS, Redis, ALB, IPs, AWS account IDs, internal domains and names):
+  python3 .gatekeeper/vault.py rules init [--user]    create gatekeeper.rules (or ~/.gatekeeper/rules.txt)
+  python3 .gatekeeper/vault.py rules add KIND PATTERN add one rule     (kinds: domain host rds redis alb
+                                                      endpoint ip aws_account name text regex)
+  python3 .gatekeeper/vault.py rules check            validate the file(s)
+  python3 .gatekeeper/vault.py rules test "TEXT"      see what would be blocked, no side effects
+  python3 .gatekeeper/vault.py rules                  show the rules in use
+
 Un-gatekeeping (or send a message starting with #guard-allow VALUE):
   python3 .gatekeeper/vault.py allow VALUE...         never gatekeep VALUE: a domain (covers its
                                                subdomains), *.domain, URL, IP or CIDR range
@@ -169,9 +177,9 @@ def load_allowlist(root):
         return set()
 
 
-PROTECT_KEYS = ("ips", "private_ips", "rds", "endpoints", "domains", "secrets", "public_domains")
+PROTECT_KEYS = ("ips", "private_ips", "rds", "endpoints", "domains", "secrets", "aws_ids", "public_domains")
 DEFAULT_PROTECT = {"ips": True, "private_ips": True, "rds": True, "endpoints": True, "domains": True,
-                   "secrets": True, "public_domains": False}
+                   "secrets": True, "aws_ids": True, "public_domains": False}
 PROTECT_HELP = {
     "ips": "public IP addresses (78.23.42.3)",
     "private_ips": "private IP addresses (10.x, 172.16-31.x, 192.168.x)",
@@ -179,6 +187,7 @@ PROTECT_HELP = {
     "endpoints": "hosts inside URLs and SSH targets (https://api.yourcompany.com/v1, root@server)",
     "domains": "any other domain name (yourcompany.com, staging.yourapp.in)",
     "secrets": "passwords, tokens, API keys, private keys, KEY=value secrets, connection strings",
+    "aws_ids": "AWS account IDs in ARNs and next to the words 'account id' (123456789012)",
     "public_domains": "well-known public sites (github.com, npmjs.com, google.com, ...); off = let them through",
 }
 
@@ -484,6 +493,191 @@ def load_watchlist(root):
         return []
 
 
+# ---------------------------------------------------------------- organisation rules file
+#
+# One plain-text file says what your organisation treats as secret: RDS/Redis/ALB hosts, server IPs,
+# AWS account IDs, internal domains and names. Files are merged (all that exist):
+#   <project>/gatekeeper.rules          commit it so the whole team gets the same rules
+#   <project>/.gatekeeper/guard-rules.txt   local to this machine and project
+#   ~/.gatekeeper/rules.txt             all your projects
+#   $GATEKEEPER_RULES                   extra file(s), separated by ':'
+
+RULES_PROJECT_FILE = "gatekeeper.rules"
+RULES_LOCAL_FILE = "guard-rules.txt"
+RULE_KINDS = {
+    # kind: (placeholder name, what the pattern means)
+    "domain": ("INTERNAL_DOMAIN", "a domain and every subdomain of it: corp.example.in"),
+    "host": ("SERVER_HOST", "a host name pattern, * = anything: app-*.internal"),
+    "rds": ("RDS_ENDPOINT", "a database host pattern: *.rds.amazonaws.com, *.proxy-*.amazonaws.com"),
+    "redis": ("REDIS_HOST", "a Redis/cache host pattern: *.cache.amazonaws.com"),
+    "alb": ("ALB_HOST", "a load balancer host pattern: *.elb.amazonaws.com"),
+    "endpoint": ("ENDPOINT", "any other endpoint host pattern: *.execute-api.*.amazonaws.com"),
+    "ip": ("SERVER_IP", "an IP address or CIDR range: 203.0.113.0/24, 10.20.0.0/16"),
+    "aws_account": ("AWS_ACCOUNT_ID", "a 12-digit AWS account ID, or `any` for every 12-digit ID in an ARN"),
+    "name": ("INTERNAL_NAME", "an internal name pattern (cluster, bucket, project, host): acme-prod-*"),
+    "text": ("SECRET_TEXT", "an exact word or phrase, for example a codename"),
+    "regex": ("SECRET_MATCH", "a regular expression for anything else"),
+}
+RULES_TEMPLATE = """# Gatekeeper rules: what this organisation treats as secret.
+# One rule per line:  kind: pattern      (# starts a comment; * matches anything)
+# Everything matching is replaced by a placeholder like {{RDS_ENDPOINT}} before Claude sees it.
+# Claude cannot read this file. Real values only ever live in .gatekeeper/vault.json.
+#
+# Kinds: domain, host, rds, redis, alb, endpoint, ip, aws_account, name, text, regex
+#
+# --- Databases (RDS, Aurora, Redis/ElastiCache) ---
+rds: *.rds.amazonaws.com
+rds: *.proxy-*.amazonaws.com
+redis: *.cache.amazonaws.com
+#
+# --- Load balancers (ALB / ELB / NLB) ---
+alb: *.elb.amazonaws.com
+alb: *.elb.*.amazonaws.com
+#
+# --- Servers: your own public IPs and private ranges ---
+# ip: 203.0.113.10
+# ip: 203.0.113.0/24
+# ip: 10.20.0.0/16
+#
+# --- AWS account IDs: list yours, or `any` to catch every 12-digit ID in ARNs ---
+# aws_account: 123456789012
+aws_account: any
+#
+# --- Internal domains (the domain and all its subdomains) ---
+# domain: yourcompany.in
+# domain: yourcompany.internal
+#
+# --- Internal names: clusters, buckets, projects, hosts ---
+# name: yourco-prod-*
+# name: yourco-staging-*
+#
+# --- Anything else ---
+# text: Project-Falcon
+# regex: \\bFALCON-[0-9]{6}\\b
+"""
+
+
+def rules_files(root):
+    paths = [os.path.join(root, RULES_PROJECT_FILE), os.path.join(vault_dir(root), RULES_LOCAL_FILE),
+             os.path.join(os.path.expanduser("~"), VAULT_DIR, "rules.txt")]
+    for extra in (os.environ.get("GATEKEEPER_RULES") or "").split(os.pathsep):
+        if extra.strip():
+            paths.append(os.path.expanduser(extra.strip()))
+    seen, out = set(), []
+    for pth in paths:
+        pth = os.path.abspath(pth)
+        if pth not in seen and os.path.isfile(pth):
+            seen.add(pth)
+            out.append(pth)
+    return out
+
+
+def parse_rules(root):
+    """Return (rules, problems): rules = [(kind, pattern)], problems = ["file:line: message"]."""
+    rules, problems = [], []
+    for path in rules_files(root):
+        try:
+            with open(path) as f:
+                lines = f.read().splitlines()
+        except OSError:
+            continue
+        for n, line in enumerate(lines, 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            kind, sep, pat = line.partition(":")
+            kind, pat = kind.strip().lower(), pat.strip()
+            if kind != "regex":
+                pat = re.sub(r"\s+#.*$", "", pat).strip()
+            where = "%s:%d" % (os.path.basename(path), n)
+            if not sep or kind not in RULE_KINDS:
+                problems.append("%s: unknown kind %r (use: %s)" % (where, kind, ", ".join(RULE_KINDS)))
+            elif not pat:
+                problems.append("%s: %s has no pattern" % (where, kind))
+            elif kind == "regex":
+                try:
+                    re.compile(pat)
+                except re.error as e:
+                    problems.append("%s: bad regex (%s)" % (where, e))
+                else:
+                    rules.append((kind, pat))
+            elif kind == "ip" and not _valid_ip_rule(pat):
+                problems.append("%s: %r is not an IP address or CIDR range" % (where, pat))
+            elif kind == "aws_account" and pat.lower() != "any" and not re.fullmatch(r"\d{12}", pat):
+                problems.append("%s: an AWS account ID has 12 digits (or write `any`)" % where)
+            else:
+                rules.append((kind, pat))
+    return rules, problems
+
+
+def load_rules(root):
+    return parse_rules(root)[0]
+
+
+def _valid_ip_rule(pat):
+    try:
+        ipaddress.ip_network(pat, strict=False)
+        return True
+    except ValueError:
+        return False
+
+
+def _glob_regex(pat):
+    body = "".join("[A-Za-z0-9_.-]*" if ch == "*" else re.escape(ch) for ch in pat)
+    return re.compile(r"(?<![\w.-])" + body + r"(?![\w-])", re.I)
+
+
+def rule_findings(text, rules):
+    """[(placeholder name, value)] for everything in TEXT that the rules say is secret."""
+    out = []
+    for kind, pat in rules:
+        name = RULE_KINDS[kind][0]
+        if kind == "domain":
+            dom = re.escape(pat.lower().lstrip("*.").rstrip("."))
+            rx = re.compile(r"(?<![\w@.-])(?:[A-Za-z0-9_-]+\.)*" + dom + r"(?![\w-])", re.I)
+        elif kind in ("host", "rds", "redis", "alb", "endpoint", "name"):
+            rx = _glob_regex(pat)
+        elif kind == "text":
+            rx = re.compile(r"(?<![\w])" + re.escape(pat) + r"(?![\w])", re.I)
+        elif kind == "regex":
+            rx = re.compile(pat)
+        elif kind == "aws_account":
+            body = r"\d{12}" if pat.lower() == "any" else re.escape(pat)
+            rx = re.compile(r"(?<!\d)" + body + r"(?!\d)")
+            if pat.lower() == "any":
+                for m in AWS_ACCOUNT_CONTEXT.finditer(text):
+                    out.append((name, next(g for g in m.groups() if g)))
+                continue
+        elif kind == "ip":
+            try:
+                net = ipaddress.ip_network(pat, strict=False)
+            except ValueError:
+                continue
+            for m in IPV4.finditer(text):
+                try:
+                    ip = ipaddress.ip_address(m.group(1))
+                except ValueError:
+                    continue
+                if ip in net:
+                    out.append(("PRIVATE_IP" if ip.is_private else "SERVER_IP", m.group(1)))
+            continue
+        else:
+            continue
+        for m in rx.finditer(text):
+            val = m.group(0)
+            if kind == "regex" and m.groups():
+                val = next((g for g in m.groups() if g), val)
+            if val:
+                out.append((name, val))
+    return out
+
+
+AWS_ACCOUNT_CONTEXT = re.compile(
+    r"(?i)(?:arn:aws[\w-]*:[a-z0-9-]*:[a-z0-9-]*:(\d{12})(?=:)|"
+    r"\baccount[\s_-]*(?:id|number|no\.?)?\s*(?:is|=|:|-)?\s*[\"']?(\d{12})(?!\d)|"
+    r"\b(\d{12})\.dkr\.ecr\.)")
+
+
 TOKENS = [
     ("AWS_ACCESS_KEY", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
     ("ANTHROPIC_API_KEY", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}")),
@@ -529,7 +723,7 @@ def _is_plain_setting(v):
             or bool(re.fullmatch(r"\d{1,5}", v)))
 
 
-def detect(text, vault=None, allow=frozenset(), watch=(), protect=None):
+def detect(text, vault=None, allow=frozenset(), watch=(), protect=None, rules=()):
     """Return a list of (suggested_name, value) for secrets found in text.
 
     PROTECT switches categories on/off (see DEFAULT_PROTECT); ALLOW is the guard-allow.txt set
@@ -560,6 +754,8 @@ def detect(text, vault=None, allow=frozenset(), watch=(), protect=None):
     for name, value in (vault or {}).items():
         if len(value) >= 4 and value in text:
             add(name, value)
+    for name, value in rule_findings(text, rules):
+        add(name, value)
     if p["secrets"]:
         for m in TOKENS[-1:][0][1].finditer(text):  # private keys first: they contain other matches
             add("PRIVATE_KEY", m.group(0))
@@ -626,6 +822,9 @@ def detect(text, vault=None, allow=frozenset(), watch=(), protect=None):
                 add("PRIVATE_IP", ip)
         elif p["ips"]:
             add("SERVER_IP", ip)
+    if p.get("aws_ids"):
+        for m in AWS_ACCOUNT_CONTEXT.finditer(text):
+            add("AWS_ACCOUNT_ID", next(g for g in m.groups() if g))
     if p["ips"]:
         for m in IPV6.finditer(text):
             v = m.group(1)
@@ -691,6 +890,8 @@ def is_protected_path(path):
         return True
     if fnmatch.fnmatch(base, "*.revealed.*") or base.endswith(".revealed"):
         return True
+    if base == RULES_PROJECT_FILE or (base in (RULES_LOCAL_FILE, "rules.txt") and "/" + VAULT_DIR + "/" in norm):
+        return True
     if re.fullmatch(r"\.env(\..+)?", base) and not base.endswith(SAFE_ENV_SUFFIXES):
         return True
     if base in ("id_rsa", "id_ed25519", "id_ecdsa") or base.endswith((".pem", ".key", ".p12", ".pfx")):
@@ -700,7 +901,7 @@ def is_protected_path(path):
 
 BASH_PROTECTED = re.compile(
     r"(?:^|[\s/'\"=<>|;&(])(?:\.env(?:\.(?!example|sample|template|dist|defaults)[\w.-]+)?|"
-    r"vault\.json|[\w.-]+\.revealed(?:\.[\w]+)?|id_rsa|id_ed25519|[\w.-]+\.pem)(?=$|[\s'\";|&)<>])"
+    r"vault\.json|gatekeeper\.rules|guard-rules\.txt|[\w.-]+\.revealed(?:\.[\w]+)?|id_rsa|id_ed25519|[\w.-]+\.pem)(?=$|[\s'\";|&)<>])"
 )
 BASH_ENV_DUMP = re.compile(r"(?:^|[;&|]\s*)(?:printenv|env)\s*(?:$|[;&|>])")
 
@@ -1312,7 +1513,7 @@ def hook_prompt():
         return 0
 
     vault = load_vault(root)
-    findings = detect(prompt, vault, load_allowlist(root), load_watchlist(root), get_protect(root))
+    findings = detect(prompt, vault, load_allowlist(root), load_watchlist(root), get_protect(root), load_rules(root))
     if findings:
         stored = store_findings(root, findings)
         pairs = [(name, value) for (_, value), (name, _) in zip(findings, stored)]
@@ -1349,7 +1550,7 @@ def hook_prompt():
                 "They are now saved only on this computer, in .gatekeeper/vault.json:\n" + summary + "\n\n")
         if action == "auto":
             copied = copy_to_clipboard(rewritten)
-            clean = not detect(rewritten, load_vault(root), load_allowlist(root), load_watchlist(root), get_protect(root))
+            clean = not detect(rewritten, load_vault(root), load_allowlist(root), load_watchlist(root), get_protect(root), load_rules(root))
             if not copied:
                 sending, why = False, "no clipboard tool found"
             elif not clean:
@@ -1457,8 +1658,8 @@ def hook_tool():
             if inner and (BASH_PROTECTED.search(inner) or BASH_ENV_DUMP.search(inner)):
                 return _deny(advice)
             return 0
-        if re.search(r"vault\.py\s+(set|reveal|remove|last)\b", cmd):
-            return _deny("Secrets guard: `set`, `reveal`, `last` and `remove` are for the user to run in their own "
+        if re.search(r"vault\.py\s+(set|reveal|remove|last|rules)\b", cmd):
+            return _deny("Secrets guard: `set`, `reveal`, `last`, `remove` and `rules` are for the user to run in their own "
                          "terminal. Ask the user to run it.")
         if BASH_PROTECTED.search(cmd) or BASH_ENV_DUMP.search(cmd):
             return _deny(advice)
@@ -1627,6 +1828,70 @@ def cmd_render(root, template, out, quiet_name=None):
     return 0
 
 
+def cmd_rules(root, args):
+    """rules [show] | init [--user] | add KIND PATTERN [--user] | check | test TEXT"""
+    sub = args[0] if args else "show"
+    user = "--user" in args
+    args = [a for a in args if a != "--user"]
+    target = (os.path.join(os.path.expanduser("~"), VAULT_DIR, "rules.txt") if user
+              else os.path.join(root, RULES_PROJECT_FILE))
+    if sub == "init":
+        if os.path.exists(target):
+            print("%s already exists; edit it, or use `rules add KIND PATTERN`." % target)
+            return 1
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "w") as f:
+            f.write(RULES_TEMPLATE)
+        print("Created %s.\nEdit it, then check it with: python3 .gatekeeper/vault.py rules check" % target)
+        if not user:
+            print("Commit it to share the rules with your team (Claude cannot read it; real values stay in the vault).")
+        return 0
+    if sub == "add" and len(args) >= 3:
+        kind, pat = args[1].lower().rstrip(":"), " ".join(args[2:])
+        if kind not in RULE_KINDS:
+            print("Unknown kind %r. Kinds: %s" % (kind, ", ".join(RULE_KINDS)), file=sys.stderr)
+            return 2
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        new_file = not os.path.exists(target)
+        with open(target, "a") as f:
+            if new_file:
+                f.write("# Gatekeeper rules (kind: pattern)\n")
+            f.write("%s: %s\n" % (kind, pat))
+        print("Added to %s: %s: %s" % (target, kind, pat))
+        return 0
+    if sub == "test" and len(args) >= 2:
+        text = " ".join(args[1:])
+        found = detect(text, {}, load_allowlist(root), load_watchlist(root), get_protect(root), load_rules(root))
+        if not found:
+            print("Nothing in that text would be blocked.")
+            return 0
+        pairs = [(n, v) for n, v in found]
+        print("Would be blocked: %s" % ", ".join(sorted({"{{%s}}" % n for n, _ in found})))
+        print("Claude would see: %s" % rewrite_with_placeholders(text, pairs))
+        return 0
+    rules, problems = parse_rules(root)
+    if sub == "check":
+        files = rules_files(root)
+        print("%d rule(s) from %d file(s)." % (len(rules), len(files)))
+        for pr in problems:
+            print("  problem: " + pr)
+        return 1 if problems else 0
+    if sub in ("show", "list"):
+        files = rules_files(root)
+        if not files:
+            print("No rules file yet. Create one: python3 .gatekeeper/vault.py rules init")
+            return 0
+        print("Rules files in use:\n" + "\n".join("  " + f for f in files))
+        for kind, pat in rules:
+            print("  %-12s %s   -> {{%s}}" % (kind, pat, RULE_KINDS[kind][0]))
+        for pr in problems:
+            print("  problem: " + pr)
+        return 0
+    print("Usage: vault.py rules [show] | init [--user] | add KIND PATTERN [--user] | check | test TEXT\n"
+          "Kinds:\n" + "\n".join("  %-12s %s" % (k, v[1]) for k, v in RULE_KINDS.items()), file=sys.stderr)
+    return 2
+
+
 def cmd_envset(root, key, value, fname=".env"):
     """Set KEY=VALUE in a .env file, filling {{NAME}} placeholders from the vault. Prints no values."""
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
@@ -1716,7 +1981,7 @@ def cmd_mask(root, path):
 def cmd_scan(root, path):
     with open(path) as f:
         text = f.read()
-    findings = detect(text, load_vault(root), load_allowlist(root), load_watchlist(root), get_protect(root))
+    findings = detect(text, load_vault(root), load_allowlist(root), load_watchlist(root), get_protect(root), load_rules(root))
     if not findings:
         print("No secrets found in %s." % path)
         return 0
@@ -1840,6 +2105,8 @@ def main(argv):
         return cmd_remove(root, rest[0])
     if cmd == "run":
         return cmd_run(root, rest)
+    if cmd == "rules":
+        return cmd_rules(root, rest)
     if cmd == "envset" and len(rest) in (2, 3):
         return cmd_envset(root, *rest)
     if cmd == "render" and len(rest) == 2:

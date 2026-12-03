@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.1.0 (2026-12-03)
+
+- **Organisation rules file.** One plain-text file (`gatekeeper.rules`, `.gatekeeper/guard-rules.txt`, `~/.gatekeeper/rules.txt` or `$GATEKEEPER_RULES`) lists what your organisation treats as secret: `rds`, `redis`, `alb`, `host`, `endpoint`, `ip` (address or CIDR), `aws_account`, `domain` (with subdomains), `name`, `text` and `regex` rules. New commands: `vault.py rules init [--user]`, `rules add KIND PATTERN`, `rules check`, `rules test "TEXT"`, `rules`. Claude can't read, edit or list the rules files.
+- **AWS account IDs** in ARNs, ECR registries and after "account id" are now gatekept by default (category `aws_ids`; `vault.py protect aws_ids off` to disable).
+
 ## 2.0.3 (2026-12-03)
 
 Found by testing with fake credentials in a live session.

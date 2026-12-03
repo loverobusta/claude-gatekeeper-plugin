@@ -309,6 +309,48 @@ class GatekeeperTest(unittest.TestCase):
         self.assertEqual(r["decision"], "block")
         self.assertNotIn("2401:4900", r["reason"].split("Copy this message")[-1])
 
+    def test_org_rules_file(self):
+        rules = os.path.join(self.proj, "gatekeeper.rules")
+        with open(rules, "w") as f:
+            f.write("# org rules\ndomain: acmecorp.in\nrds: *.rds.amazonaws.com\nredis: *.cache.amazonaws.com\n"
+                    "alb: *.elb.amazonaws.com   # load balancers\nip: 203.0.113.0/24\naws_account: 123456789012\n"
+                    "name: acme-prod-*\ntext: Project-Falcon\nregex: \\bFAL-(\\d{6})\\b\n")
+        rc, out, _ = self.run_vault(["rules", "check"])
+        self.assertEqual(rc, 0, out)
+        text = ("api.acmecorp.in; redis acme-c.x1.0001.aps1.cache.amazonaws.com; lb acme-alb-1.ap-south-1.elb.amazonaws.com; "
+                "ip 203.0.113.77; acct 123456789012; arn:aws:iam::999988887777:role/dev; acme-prod-bucket; "
+                "Project-Falcon; ticket FAL-123456")
+        r = self.hook("hook-prompt", {"prompt": text})
+        self.assertEqual(r["decision"], "block")
+        shown = r["reason"].split("Copy this message")[-1]
+        for leaked in ("acmecorp.in", "acme-c.x1", "acme-alb", "203.0.113.77", "123456789012", "999988887777",
+                       "acme-prod-bucket", "Project-Falcon", "123456"):
+            self.assertNotIn(leaked, shown, leaked)
+        for name in ("INTERNAL_DOMAIN", "REDIS_HOST", "ALB_HOST", "AWS_ACCOUNT_ID", "INTERNAL_NAME", "SECRET_TEXT"):
+            self.assertIn("{{%s" % name, shown)
+        # Claude can neither read nor change the rules, and can't list them.
+        for tool, ti in (("Read", {"file_path": rules}), ("Bash", {"command": "cat gatekeeper.rules"}),
+                         ("Bash", {"command": "python3 .gatekeeper/vault.py rules"}),
+                         ("Edit", {"file_path": os.path.join(self.proj, ".gatekeeper", "guard-rules.txt")})):
+            r = self.hook("hook-tool", {"tool_name": tool, "tool_input": ti})
+            self.assertEqual(r["hookSpecificOutput"]["permissionDecision"], "deny", (tool, ti))
+        # allow list still wins, and ordinary text is untouched
+        self.hook("hook-prompt", {"prompt": "#guard-allow acmecorp.in"})
+        self.assertIsNone(self.hook("hook-prompt", {"prompt": "mail support@acmecorp.in about github.com"}))
+
+    def test_rules_bad_lines_are_reported(self):
+        with open(os.path.join(self.proj, "gatekeeper.rules"), "w") as f:
+            f.write("bogus: x\nip: not-an-ip\naws_account: 12\nregex: (\n")
+        rc, out, _ = self.run_vault(["rules", "check"])
+        self.assertEqual(rc, 1)
+        self.assertEqual(out.count("problem:"), 4)
+
+    def test_aws_account_ids_builtin(self):
+        for text in ("role arn:aws:iam::123456789012:role/x", "my account id is 123456789012",
+                     "123456789012.dkr.ecr.ap-south-1.amazonaws.com/app"):
+            self.assertEqual(self.hook("hook-prompt", {"prompt": text})["decision"], "block", text)
+        self.assertIsNone(self.hook("hook-prompt", {"prompt": "order number 555566667777 shipped"}))
+
 
 if __name__ == "__main__":
     unittest.main()
