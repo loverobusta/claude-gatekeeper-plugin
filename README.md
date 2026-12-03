@@ -37,6 +37,7 @@ Gatekeeper removes those paths without changing how you work. You still paste lo
 - [Harden: Claude Code's own protection as a backstop](#harden-claude-codes-own-protection-as-a-backstop)
 - [See real values yourself](#see-real-values-yourself)
 - [Let something through (allow list)](#let-something-through-allow-list)
+- [Find and mask hard-coded credentials](#find-and-mask-hard-coded-credentials)
 - [See whether it's on](#see-whether-its-on)
 - [Turn it off for a project](#turn-it-off-for-a-project)
 - [Command reference](#command-reference)
@@ -90,10 +91,7 @@ Inside a Claude Code session the same works with `/plugin marketplace add lovero
    ```bash
    python3 .gatekeeper/vault.py harden --sandbox
    ```
-4. Optional: find secrets already hard-coded in your source files (Claude can read those):
-   ```bash
-   python3 .gatekeeper/vault.py scan .
-   ```
+4. Find credentials already hard-coded in your source files (Claude can read those) and move them into the vault: run `/gatekeeper:scan`, then `/gatekeeper:mask`. See [Find and mask hard-coded credentials](#find-and-mask-hard-coded-credentials).
 5. Work as usual. Paste an IP, endpoint or key and Gatekeeper takes it from there.
 
 ## How a blocked message works
@@ -264,6 +262,40 @@ If a value isn't secret, start a message with `#guard-allow VALUE` (or run `vaul
 
 `#guard-unallow VALUE` guards it again. The list is `.gatekeeper/guard-allow.txt`. To switch a whole category off: `#guard-protect domains off` (categories: `ips`, `private_ips`, `rds`, `endpoints`, `domains`, `secrets`, `aws_ids`, `public_domains`). To always guard your own domains even when `domains` is off, list them in `.gatekeeper/guard-watch.txt`.
 
+## Find and mask hard-coded credentials
+
+The guard keeps new secrets out of the conversation, but a password or database host already written into `src/db.ts` or `docker-compose.yml` is readable by Claude like any other code. Two commands clean that up without Claude ever seeing the values:
+
+**`/gatekeeper:scan`** (or `/gatekeeper:scan src/`) lists the files that contain credentials and what kind each is. Values are never shown.
+
+```
+docker-compose.yml: DB_HOST x1
+src/db.ts: DB_PASSWORD x1, RDS_ENDPOINT x1
+```
+
+**`/gatekeeper:mask`** (or `/gatekeeper:mask src/db.ts`) then:
+
+1. shows a preview of which values would become which placeholders, and asks you to confirm (you can leave some out);
+2. moves each value into the vault and replaces it in the file with its placeholder:
+   ```ts
+   const DB_PASSWORD = "{{DB_PASSWORD}}";                           // was the real password
+   const client = new Client({ host: "{{RDS_ENDPOINT}}", ... });   // was the real RDS host
+   ```
+3. offers to make the code work again: it changes `"{{DB_PASSWORD}}"` to `process.env.DB_PASSWORD` (or the equivalent in your language) and puts the real value into `.env` with `vault.py envset`, still without seeing it.
+
+The originals are kept in `.gatekeeper/backups/`, hidden from Claude. To undo, run `python3 .gatekeeper/vault.py unmask FILE` in your terminal. `.env` and files written by `render` are never masked, because they hold real values on purpose.
+
+The same in your terminal:
+
+```bash
+python3 .gatekeeper/vault.py scan .                           # report only
+python3 .gatekeeper/vault.py mask --dry-run .                 # preview, changes nothing
+python3 .gatekeeper/vault.py mask --skip DB_HOST .            # mask everything except DB_HOST
+python3 .gatekeeper/vault.py unmask src/db.ts                 # undo (you only)
+```
+
+**Rotate what you mask.** If a file was ever committed or shared, the old values are still in git history and copies elsewhere. Masking stops new leaks; rotating the credential makes the old one useless.
+
 ## See whether it's on
 
 **Always visible, in the terminal:** add Gatekeeper to Claude Code's status line, the row at the bottom of the screen. Run once, in your terminal:
@@ -294,6 +326,8 @@ The status line is a Claude Code terminal feature; if it doesn't appear in your 
 /gatekeeper:disable     guard off; after one confirmation Gatekeeper stays silent
 /gatekeeper:enable      guard back on, with your previous mode
 /gatekeeper:status      show whether it's on
+/gatekeeper:scan        find credentials hard-coded in project files
+/gatekeeper:mask        move them into the vault, leave placeholders
 ```
 
 Or send `#guard-disable` / `#guard-enable`, or run `vault.py disable` / `enable` in your terminal. `vault.py status` shows the state, the categories and the allow list.
@@ -312,7 +346,8 @@ Run in your own terminal, inside the project (`.gatekeeper/vault.py`):
 | `render TEMPLATE OUT` | fill placeholders into a file (then blocked from Claude) |
 | `reveal FILE` | write `FILE.revealed.<ext>` with real values |
 | `run -- "command"` | run with real values, print masked output |
-| `mask FILE` | replace real values in a file with placeholders |
+| `mask [--dry-run] [--skip/--only NAMES] PATH…` | move hard-coded credentials in files or folders into the vault, leave placeholders |
+| `unmask FILE` | undo `mask` for a file (you only) |
 | `scan FILE\|DIR` | report possible secrets in a file or a whole folder (kinds only) |
 | `rules [init\|add\|check\|test]` | your organisation's rules file |
 | `harden [--sandbox] [--local] [--dry-run]` | add Claude Code's deny rules and sandbox for the protected files |
@@ -331,7 +366,7 @@ Run in your own terminal, inside the project (`.gatekeeper/vault.py`):
 Gatekeeper is a strong safety net, not a sandbox. Know these limits:
 
 - **Code Claude writes and then runs.** A hook sees the command (`python3 tool.py`), not what the script does inside. Gatekeeper denies writing code that mentions `.gatekeeper/`, but a script can still open `.env`. Run `vault.py harden --sandbox` so the operating system blocks it.
-- **Secrets already inside ordinary files.** Claude can read your source files, and a hook can't change what `Read` returns. If a real host or password is hard-coded in `src/db.ts` or `docker-compose.yml`, Claude can see it. Find them with `python3 .gatekeeper/vault.py scan .` (kinds only, values hidden), then move them into the vault and use placeholders, or run `vault.py mask FILE`.
+- **Secrets already inside ordinary files.** Claude can read your source files, and a hook can't change what `Read` returns. If a real host or password is hard-coded in `src/db.ts` or `docker-compose.yml`, Claude can see it until you run `/gatekeeper:scan` and `/gatekeeper:mask`. Detection is pattern-based, so review the preview: an unusual secret format can be missed, and once in a while something harmless is flagged.
 - **Values printed in forms masking doesn't know.** `run` masks raw, base64, hex, URL-encoded, JSON-escaped and reversed forms, but a command that transforms a value some other way (split into pieces, hashed, encrypted) can still print it. Only the secrets a command names are available to it.
 - **Ordinary words in the vault** (`admin`, your project name) are masked in `run` output but not blocked in messages and code. Keep real secrets distinctive.
 - **The block message shows you the value.** It suggests `#guard-allow <value>`. Only you see it; Claude never receives a blocked message.
@@ -394,6 +429,7 @@ scripts/vault.py                  vault, detection, hooks, CLI (Python standard 
 skills/gatekeeper/                /gatekeeper setup
 skills/disable/, skills/enable/   /gatekeeper:disable, /gatekeeper:enable
 skills/status/                    /gatekeeper:status
+skills/scan/, skills/mask/        /gatekeeper:scan, /gatekeeper:mask
 skills/secrets-guard/             rules Claude follows (not a slash command)
 docs/gatekeeper-overview.svg     the overview image at the top of this page
 tests/test_gatekeeper.py          core tests
@@ -403,7 +439,7 @@ tests/test_v23.py                 2.3.0 behaviour: terminal-only commands, fail-
 ```
 
 ```bash
-python3 -m unittest discover -s tests -v        # 270 tests
+python3 -m unittest discover -s tests -v        # 272 tests
 GK_VAULT=~/.claude/plugins/cache/loverobusta-gatekeeper/gatekeeper/<version>/scripts/vault.py \
   python3 -m unittest tests/test_audit.py tests/test_audit_v2.py   # test an installed copy instead
 ```

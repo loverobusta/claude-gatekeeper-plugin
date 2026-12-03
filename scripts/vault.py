@@ -26,7 +26,9 @@ Agent-safe commands (output never contains real values):
   python3 .gatekeeper/vault.py envset KEY VALUE [.env]  set KEY in .env; VALUE may use {{NAME}}
   python3 .gatekeeper/vault.py import FILE            move a dotenv file's values into the
                                                vault and write FILE.template
-  python3 .gatekeeper/vault.py mask FILE              replace leaked real values in FILE
+  python3 .gatekeeper/vault.py mask [--dry-run] PATH...  move hard-coded credentials in files or
+                                               folders into the vault, leave {{NAME}} placeholders
+  python3 .gatekeeper/vault.py unmask FILE           undo `mask` for FILE (you only)
                                                with placeholders
   python3 .gatekeeper/vault.py scan FILE|DIR          report secrets found in a file or a whole
                                                folder (kinds only, values hidden)
@@ -1097,9 +1099,10 @@ def detect(text, vault=None, allow=frozenset(), watch=(), protect=None, rules=()
     return keep
 
 
-def store_findings(root, findings):
-    """Save findings in the vault, reusing names for known values. Returns [(name, is_new)]."""
-    vault = load_vault(root)
+def store_findings(root, findings, save=True, vault=None):
+    """Save findings in the vault, reusing names for known values. Returns [(name, is_new)].
+    With save=False, work out the same names without writing (for --dry-run)."""
+    vault = dict(load_vault(root) if vault is None else vault)
     by_value = {v: k for k, v in vault.items()}
     out = []
     for name, value in findings:
@@ -1116,7 +1119,8 @@ def store_findings(root, findings):
         vault[final] = value
         by_value[value] = final
         out.append((final, True))
-    save_vault(root, vault)
+    if save:
+        save_vault(root, vault)
     return out
 
 
@@ -1238,7 +1242,7 @@ def copy_to_clipboard(text):
     return False
 
 
-RELEASE = "2.4.1"  # keep equal to .claude-plugin/plugin.json (a test checks it)
+RELEASE = "2.5.0"  # keep equal to .claude-plugin/plugin.json (a test checks it)
 
 
 def _plugin_version():
@@ -1992,7 +1996,7 @@ def _deny(reason):
 
 
 USER_ONLY_CLI = {"reveal", "last", "remove", "rules", "allow", "unallow", "protect", "mode", "showreal",
-                 "autoreveal", "disable", "watch", "unwatch", "harden", "statusline"}
+                 "autoreveal", "disable", "watch", "unwatch", "harden", "statusline", "unmask"}
 AGENT_VAULT_CMDS = {"run", "render", "import", "envset", "mask", "scan", "list", "init", "doctor", "status",
                     "version", "help", "enable", "-h", "--help"}
 USER_ONLY_CMDS = USER_ONLY_CLI | {"set"}
@@ -2987,17 +2991,135 @@ def cmd_import(root, path):
     return 0
 
 
-def cmd_mask(root, path):
+BACKUP_DIR = "backups"
+
+
+def _text_files(root, paths):
+    """Text files under PATHS (files or folders), skipping dependencies, builds and secret files."""
+    for top in paths:
+        if os.path.isfile(top):
+            yield top
+            continue
+        for d, dirs, files in os.walk(top):
+            dirs[:] = sorted(x for x in dirs if x not in SCAN_SKIP_DIRS)
+            for fn in sorted(files):
+                yield os.path.join(d, fn)
+
+
+def _read_text(path):
+    try:
+        if os.path.getsize(path) > 1_000_000:
+            return None
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def cmd_mask(root, args):
+    """mask [--dry-run] [--skip NAME,...] [--only NAME,...] PATH...
+
+    Find hard-coded credentials in files (the same detection as `scan`), move each value into the vault and
+    replace it in the file with its {{NAME}} placeholder. Values already in the vault are masked too.
+    Prints names and kinds, never values. The original of each changed file is kept in
+    .gatekeeper/backups/ (hidden from Claude); `vault.py unmask FILE` puts it back."""
+    dry = "--dry-run" in args
+    skip, only, paths, k = set(), None, [], 0
+    while k < len(args):
+        a = args[k]
+        if a in ("--skip", "--only") and k + 1 < len(args):
+            names = {n.strip().strip("{}").upper() for n in args[k + 1].split(",") if n.strip()}
+            if a == "--skip":
+                skip |= names
+            else:
+                only = (only or set()) | names
+            k += 2
+            continue
+        if a != "--dry-run":
+            paths.append(a)
+        k += 1
+    if not paths:
+        print("Usage: vault.py mask [--dry-run] [--skip NAME,...] [--only NAME,...] FILE|DIR ...", file=sys.stderr)
+        return 2
+    for pth in paths:
+        if os.path.isfile(pth) and (is_protected_path(pth) or os.path.realpath(pth) in rendered_files(root)):
+            print("Not masking %s: it holds real values on purpose (.env, rendered files). Use `import` for a "
+                  ".env file." % pth, file=sys.stderr)
+            return 2
     vault = load_vault(root)
-    with open(path) as f:
-        text = f.read()
-    masked = mask(text, vault)
-    if masked != text:
-        with open(path, "w") as f:
-            f.write(masked)
-        print("Masked real values in %s." % path)
-    else:
-        print("No vault values found in %s." % path)
+    allow, watch, prot, rules = load_allowlist(root), load_watchlist(root), get_protect(root), load_rules(root)
+    plan, sim_vault = [], dict(vault)
+    for fp in _text_files(root, paths):
+        if is_protected_path(fp) or os.path.realpath(fp) in rendered_files(root):
+            continue
+        text = _read_text(fp)
+        if text is None:
+            continue
+        found = detect(text, sim_vault, allow, watch, prot, rules)
+        found = [(n, v) for n, v in found if not PLACEHOLDER_RE.fullmatch(v)]
+        if not found:
+            continue
+        names = store_findings(root, found, save=False, vault=sim_vault)
+        pairs = []
+        for (n0, v), (name, is_new) in zip(found, names):
+            if name in skip or (only is not None and name not in only):
+                continue
+            pairs.append((name, v, is_new))
+            sim_vault[name] = v
+        if pairs:
+            plan.append((fp, text, pairs))
+    if not plan:
+        print("Nothing to mask: no hard-coded credentials found%s." % (" (after --skip/--only)" if skip or only else ""))
+        return 0
+    total = 0
+    for fp, text, pairs in plan:
+        rel = os.path.relpath(fp, root)
+        new_text = text
+        for name, v, _ in sorted(pairs, key=lambda x: -len(x[1])):
+            new_text = new_text.replace(v, "{{%s}}" % name)
+        count = sum(text.count(v) for _, v, _ in pairs)
+        total += count
+        desc = ", ".join("{{%s}}%s" % (n, " (new)" if new else "") for n, _, new in pairs)
+        print("%s: %s (%d place%s)" % (rel, desc, count, "" if count == 1 else "s"))
+        if dry:
+            continue
+        bdir = os.path.join(ensure_vault_dir(root), BACKUP_DIR, os.path.dirname(rel))
+        os.makedirs(bdir, exist_ok=True)
+        bak = os.path.join(bdir, "%s.%d" % (os.path.basename(rel), int(time.time())))
+        shutil.copy2(fp, bak)
+        os.chmod(bak, 0o600)
+        mode = os.stat(fp).st_mode
+        _atomic_write(fp, new_text, mode & 0o777)
+    if dry:
+        print("\nDry run: nothing changed. %d value(s) in %d file(s) would become placeholders." % (total, len(plan)))
+        return 0
+    new = [(n, v) for _, _, pairs in plan for n, v, is_new in pairs if is_new]
+    if new:
+        merged = load_vault(root)
+        for n, v in new:
+            merged[n] = v
+        save_vault(root, merged)
+    print("\nMasked %d value(s) in %d file(s); %d new secret(s) stored in the vault. Originals are in "
+          ".gatekeeper/backups/ (undo: vault.py unmask FILE)." % (total, len(plan), len(set(new))))
+    print("The code now contains placeholders like {{NAME}}. Make it read the value at runtime instead (for "
+          "example from process.env / os.environ), and put the real value in .env with: "
+          "vault.py envset NAME '{{NAME}}'.")
+    print("If these files were ever committed, the old values are still in git history: rotate those credentials.")
+    return 0
+
+
+def cmd_unmask(root, path):
+    """Put back the newest backup of PATH that `mask` made."""
+    rel = os.path.relpath(os.path.abspath(path), root)
+    bdir = os.path.join(vault_dir(root), BACKUP_DIR, os.path.dirname(rel))
+    cands = sorted(glob.glob(os.path.join(bdir, glob.escape(os.path.basename(rel)) + ".*")),
+                   key=lambda x: int(x.rsplit(".", 1)[1]) if x.rsplit(".", 1)[1].isdigit() else 0)
+    if not cands:
+        print("No backup of %s." % rel, file=sys.stderr)
+        return 1
+    shutil.copy2(cands[-1], path)
+    os.remove(cands[-1])
+    print("Restored %s from its backup (real values are back in the file)." % rel)
     return 0
 
 
@@ -3246,8 +3368,10 @@ def _main_cli(cmd, rest):
         return rc
     if cmd == "import" and len(rest) == 1:
         return cmd_import(root, rest[0])
-    if cmd == "mask" and len(rest) == 1:
-        return cmd_mask(root, rest[0])
+    if cmd == "mask" and rest:
+        return cmd_mask(root, rest)
+    if cmd == "unmask" and len(rest) == 1:
+        return cmd_unmask(root, rest[0])
     if cmd == "scan" and len(rest) == 1:
         return cmd_scan(root, rest[0])
     print(__doc__)

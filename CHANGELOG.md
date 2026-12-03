@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.5.0 (2026-12-03)
+
+- **`/gatekeeper:scan`** finds credentials hard-coded in ordinary project files (which Claude can read) and lists them by file and kind, never by value. Dependency and build folders and secret files are skipped.
+- **`/gatekeeper:mask`** previews, asks you to confirm, then moves those values into the vault and leaves `{{NAME}}` placeholders in the files. It then offers to switch the code to environment lookups and fill `.env` with `envset`, still without seeing the values.
+- `vault.py mask` now works on folders and finds new credentials (not only values already in the vault), with `--dry-run`, `--skip` and `--only`. Originals go to `.gatekeeper/backups/` (hidden from Claude); `vault.py unmask FILE` restores one (you only).
+
 ## 2.4.1 (2026-12-03)
 
 - Found testing in VS Code: checking whether Gatekeeper is set up (`[ -f .gatekeeper/vault.py ]`, `test -d .gatekeeper`, `ls .gatekeeper`) is no longer blocked; these only look at file names. Reading or writing anything inside `.gatekeeper/` is still denied.

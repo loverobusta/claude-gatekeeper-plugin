@@ -165,5 +165,49 @@ class V23(unittest.TestCase):
             self.assertEqual(self.tool("Bash", {"command": bad}), "deny", bad)
 
 
+    def _write(self, rel, text):
+        fp = os.path.join(self.proj, rel)
+        os.makedirs(os.path.dirname(fp), exist_ok=True)
+        with open(fp, "w") as f:
+            f.write(text)
+        return fp
+
+    def test_mask_moves_hardcoded_credentials_into_the_vault(self):
+        pw = "Sup3r" + "S3cret!x9"
+        host = "prod-db.c9xk2.ap-south-1.rds." + "amazonaws.com"
+        src = self._write("src/db.ts", 'const DB_PASSWORD = "%s";\nconst c = new Client({ host: "%s" });\n'
+                                       'const u = process.env.DB_HOST;\n' % (pw, host))
+        self._write("node_modules/x/i.js", 'k = "%s"\n' % ip(78, 23, 42, 3))
+        env = self._write(".env", "A=" + pw + "\n")
+        rc, out, _ = self.cli(["scan", "."])
+        self.assertEqual(rc, 1)
+        self.assertIn("src/db.ts", out)
+        self.assertNotIn("node_modules", out)
+        self.assertNotIn(pw, out)
+        rc, out, _ = self.cli(["mask", "--dry-run", "."])
+        self.assertIn("{{DB_PASSWORD}}", out)
+        self.assertNotIn(pw, out)
+        self.assertIn(pw, open(src).read())  # dry run changes nothing
+        rc, out, err = self.cli(["mask", "--skip", "RDS_ENDPOINT", "."], env=self.agent_env)  # Claude may run it
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn(pw, out)
+        text = open(src).read()
+        self.assertNotIn(pw, text)
+        self.assertIn('"{{DB_PASSWORD}}"', text)
+        self.assertIn(host, text)  # skipped
+        self.assertIn("process.env.DB_HOST", text)
+        self.assertEqual(open(env).read(), "A=" + pw + "\n")  # .env never masked
+        rc, out, _ = self.cli(["list"])
+        self.assertIn("DB_PASSWORD", out)
+        # the backup is hidden from Claude, and only the user can undo
+        self.assertEqual(self.tool("Bash", {"command": "cat .gatekeeper/backups/src/*"}), "deny")
+        self.assertEqual(self.cli(["unmask", "src/db.ts"], env=self.agent_env)[0], 4)
+        self.assertEqual(self.cli(["unmask", "src/db.ts"])[0], 0)
+        self.assertIn(pw, open(src).read())
+        self.assertEqual(self.cli(["mask", ".env"])[0], 2)
+        self.assertEqual(self.tool("Bash", {"command": "python3 .gatekeeper/vault.py mask --dry-run ."}), None)
+        self.assertEqual(self.tool("Bash", {"command": "python3 .gatekeeper/vault.py unmask src/db.ts"}), "deny")
+
+
 if __name__ == "__main__":
     unittest.main()
