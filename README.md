@@ -260,7 +260,7 @@ claude plugin uninstall gatekeeper@loverobusta-gatekeeper
 claude plugin marketplace remove loverobusta-gatekeeper
 ```
 
-Or, inside Claude Code: `/plugin` → **Manage plugins** → **gatekeeper** → **Uninstall**. Then restart Claude Code, or quit and reopen the Claude desktop app. The hooks, skills and the plugin's own files in `~/.claude/plugins/` are removed.
+Or, inside Claude Code: run `/plugin`, open your installed plugins, select **gatekeeper** and uninstall it. Then restart Claude Code, or quit and reopen the Claude desktop app. The hooks, skills and the plugin's own files in `~/.claude/plugins/` are removed.
 
 If your team turned it on through a project's `.claude/settings.json`, also delete the `"gatekeeper@loverobusta-gatekeeper": true` line under `enabledPlugins` and the `loverobusta-gatekeeper` entry under `extraKnownMarketplaces`. Otherwise Claude Code offers to install it again.
 
