@@ -51,6 +51,11 @@ Your organisation's rules (RDS, Redis, ALB, IPs, AWS account IDs, internal domai
   python3 .gatekeeper/vault.py rules test "TEXT"      see what would be blocked, no side effects
   python3 .gatekeeper/vault.py rules                  show the rules in use
 
+On/off indicator in Claude Code's status line (bottom of the terminal):
+  python3 .gatekeeper/vault.py statusline install    add it (keeps any status line you already have)
+  python3 .gatekeeper/vault.py statusline            show what it says for this project
+  python3 .gatekeeper/vault.py statusline remove     take it out again
+
 Claude Code's own protection for the same files (OS-level backstop):
   python3 .gatekeeper/vault.py harden [--sandbox] [--local] [--dry-run]
                                                add permission deny rules (and the Bash sandbox) to
@@ -1233,7 +1238,7 @@ def copy_to_clipboard(text):
     return False
 
 
-RELEASE = "2.3.0"  # keep equal to .claude-plugin/plugin.json (a test checks it)
+RELEASE = "2.4.0"  # keep equal to .claude-plugin/plugin.json (a test checks it)
 
 
 def _plugin_version():
@@ -1987,7 +1992,7 @@ def _deny(reason):
 
 
 USER_ONLY_CLI = {"reveal", "last", "remove", "rules", "allow", "unallow", "protect", "mode", "showreal",
-                 "autoreveal", "disable", "watch", "unwatch", "harden"}
+                 "autoreveal", "disable", "watch", "unwatch", "harden", "statusline"}
 AGENT_VAULT_CMDS = {"run", "render", "import", "envset", "mask", "scan", "list", "init", "doctor", "status",
                     "version", "help", "enable", "-h", "--help"}
 USER_ONLY_CMDS = USER_ONLY_CLI | {"set"}
@@ -2769,6 +2774,73 @@ def cmd_rules(root, args):
     return 2
 
 
+STATUSLINE_SCRIPT = '#!/usr/bin/env python3\n"""Gatekeeper status line for Claude Code (installed by `vault.py statusline install`).\n\nShows whether Gatekeeper\'s secrets guard is on for the project Claude Code is working in, and how\nmany secrets are stored. It reads only Gatekeeper\'s settings and the NAMES in the vault, never values.\nIf you had a status line before, it runs first and Gatekeeper\'s part is added after it.\n"""\nimport json\nimport os\nimport subprocess\nimport sys\n\nHERE = os.path.dirname(os.path.abspath(__file__))\nSTATE = os.path.join(HERE, "gatekeeper-statusline.json")\nG, R, Y, D, X = "\\033[32m", "\\033[31m", "\\033[33m", "\\033[2m", "\\033[0m"\n\n\ndef find_root(start):\n    cur = os.path.abspath(start or os.getcwd())\n    while True:\n        if os.path.isdir(os.path.join(cur, ".gatekeeper")):\n            return cur\n        parent = os.path.dirname(cur)\n        if parent == cur:\n            return None\n        cur = parent\n\n\ndef load(path):\n    try:\n        with open(path) as f:\n            return json.load(f)\n    except FileNotFoundError:\n        return None\n    except (OSError, ValueError):\n        return "corrupt"\n\n\ndef plugin_enabled(project):\n    """False only when Gatekeeper is switched off in Claude Code\'s own settings."""\n    for path in (os.path.join(project or "", ".claude", "settings.local.json"),\n                 os.path.join(project or "", ".claude", "settings.json"),\n                 os.path.expanduser("~/.claude/settings.json")):\n        cfg = load(path)\n        if isinstance(cfg, dict):\n            for key, val in (cfg.get("enabledPlugins") or {}).items():\n                if key.startswith("gatekeeper@") and val is False:\n                    return False\n            if cfg.get("disableAllHooks") is True:\n                return False\n    return True\n\n\ndef gatekeeper_part(data):\n    ws = data.get("workspace") or {}\n    start = ws.get("current_dir") or data.get("cwd") or ws.get("project_dir")\n    root = find_root(start)\n    if not plugin_enabled(root or ws.get("project_dir") or start):\n        return R + "\\U0001F513 Gatekeeper OFF (plugin disabled)" + X\n    if not root:\n        return G + "\\U0001F512 Gatekeeper on" + X + D + " · not set up here" + X\n    cfg = load(os.path.join(root, ".gatekeeper", "config.json"))\n    if cfg == "corrupt":\n        return Y + "⚠ Gatekeeper on · settings damaged, run vault.py doctor" + X\n    cfg = cfg or {}\n    mode = cfg.get("mode") if cfg.get("mode") in ("ask", "auto", "manual", "off") else \\\n        ("off" if cfg.get("guard") is False else "ask")\n    if mode == "off":\n        return R + "\\U0001F513 Gatekeeper OFF" + X + D + " · /gatekeeper:enable" + X\n    vault = load(os.path.join(root, ".gatekeeper", "vault.json"))\n    if vault == "corrupt":\n        return Y + "⚠ Gatekeeper on · vault damaged, run vault.py doctor" + X\n    n = sum(1 for k in (vault or {}) if k[:1].isupper())\n    extra = "%d secret%s" % (n, "" if n == 1 else "s")\n    return G + "\\U0001F512 Gatekeeper ON" + X + D + " · " + extra + X\n\n\ndef main():\n    raw = sys.stdin.read()\n    try:\n        data = json.loads(raw) if raw.strip() else {}\n    except ValueError:\n        data = {}\n    parts = []\n    state = load(STATE)\n    prev = state.get("previous") if isinstance(state, dict) else None\n    if prev:\n        try:\n            out = subprocess.run(prev, shell=True, input=raw, capture_output=True, text=True, timeout=5).stdout\n            out = out.rstrip("\\n")\n            if out:\n                parts.append(out)\n        except (OSError, subprocess.SubprocessError):\n            pass\n    try:\n        mine = gatekeeper_part(data)\n    except Exception:  # noqa: BLE001 - a status line must never crash\n        mine = Y + "⚠ Gatekeeper status unknown" + X\n    if parts:\n        lines = parts[0].split("\\n")\n        lines[-1] = lines[-1] + D + "  │  " + X + mine\n        print("\\n".join(lines))\n    else:\n        print(mine)\n\n\nif __name__ == "__main__":\n    main()\n'
+STATUSLINE_NAME = "gatekeeper-statusline.py"
+
+
+def cmd_statusline(root, args):
+    """statusline [show|install|remove]: Gatekeeper's on/off indicator in Claude Code's status line."""
+    sub = args[0] if args else "show"
+    claude_dir = os.path.expanduser("~/.claude")
+    script_path = os.path.join(claude_dir, STATUSLINE_NAME)
+    state_path = os.path.join(claude_dir, "gatekeeper-statusline.json")
+    settings_path = os.path.join(claude_dir, "settings.json")
+    command = "python3 " + script_path.replace(os.path.expanduser("~"), "~", 1)
+    if sub == "show":
+        mod = {"__name__": "gk_statusline", "__file__": os.path.join(os.path.expanduser("~/.claude"), STATUSLINE_NAME)}
+        exec(compile(STATUSLINE_SCRIPT, STATUSLINE_NAME, "exec"), mod)
+        print(mod["gatekeeper_part"]({"cwd": root}))
+        return 0
+    try:
+        with open(settings_path) as f:
+            settings = json.load(f)
+    except FileNotFoundError:
+        settings = {}
+    except ValueError:
+        print("%s is not valid JSON; fix it first." % settings_path, file=sys.stderr)
+        return 2
+    current = settings.get("statusLine") or {}
+    ours = STATUSLINE_NAME in (current.get("command") or "")
+    if sub == "install":
+        os.makedirs(claude_dir, exist_ok=True)
+        _atomic_write(script_path, STATUSLINE_SCRIPT, 0o755)
+        if not ours:
+            prev = current.get("command") if current.get("type") == "command" else None
+            _atomic_write(state_path, json.dumps({"previous": prev, "previous_setting": current or None}, indent=2))
+            settings["statusLine"] = {"type": "command", "command": command, "padding": current.get("padding", 0)}
+            _atomic_write(settings_path, json.dumps(settings, indent=2) + "\n", 0o644)
+        print("Gatekeeper status line installed%s." % (
+            " (your existing status line still shows first)" if (current and not ours and current.get("command")) else ""))
+        print("It shows: 🔒 Gatekeeper ON · N secrets, or 🔓 Gatekeeper OFF, at the bottom of Claude Code "
+              "in the terminal. Restart Claude Code to see it.")
+        return 0
+    if sub == "remove":
+        if ours:
+            st = load_json_file(state_path) or {}
+            if st.get("previous_setting"):
+                settings["statusLine"] = st["previous_setting"]
+            else:
+                settings.pop("statusLine", None)
+            _atomic_write(settings_path, json.dumps(settings, indent=2) + "\n", 0o644)
+        for pth in (script_path, state_path):
+            try:
+                os.remove(pth)
+            except OSError:
+                pass
+        print("Gatekeeper status line removed%s." % (" and your previous status line restored" if ours else ""))
+        return 0
+    print("Usage: vault.py statusline [show|install|remove]", file=sys.stderr)
+    return 2
+
+
+def load_json_file(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
 HARDEN_ENV_NAMES = (".env", ".env.local", ".env.development", ".env.development.local", ".env.production",
                     ".env.production.local", ".env.staging", ".env.test", ".env.test.local")
 
@@ -3042,6 +3114,7 @@ def _main_cli(cmd, rest):
         return cmd_doctor(project_root()) if cmd == "doctor" else print(VERSION) or 0
     root = project_root()
     read_only = (cmd == "rules" and rest and rest[0] in ("check", "test")) or \
+                (cmd == "statusline" and (not rest or rest[0] == "show")) or \
                 (cmd in ("allow", "protect", "mode", "showreal", "autoreveal") and not rest)
     if cmd in USER_ONLY_CLI and not read_only and not _run_by_user(root):
         if not (cmd == "disable" and load_config(root).get("disable_requested")):
@@ -3152,6 +3225,8 @@ def _main_cli(cmd, rest):
         return cmd_rules(root, rest)
     if cmd == "harden":
         return cmd_harden(root, rest)
+    if cmd == "statusline":
+        return cmd_statusline(root, rest)
     if cmd == "envset" and len(rest) in (2, 3):
         return cmd_envset(root, *rest)
     if cmd == "render" and len(rest) == 2:

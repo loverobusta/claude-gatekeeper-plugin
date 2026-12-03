@@ -126,5 +126,36 @@ class V23(unittest.TestCase):
         self.assertIsNone(self.tool("Bash", {"command": "git add -A"}))
 
 
+    def test_statusline_install_show_and_remove(self):
+        claude = os.path.join(self.home, ".claude")
+        os.makedirs(claude, exist_ok=True)
+        settings = os.path.join(claude, "settings.json")
+        with open(settings, "w") as f:
+            json.dump({"statusLine": {"type": "command", "command": "echo mine"}, "theme": "dark"}, f)
+        self.assertEqual(self.cli(["statusline", "install"], env=self.agent_env)[0], 4)
+        self.assertEqual(self.cli(["statusline", "install"])[0], 0)
+        cfg = json.load(open(settings))
+        self.assertIn("gatekeeper-statusline.py", cfg["statusLine"]["command"])
+        self.assertEqual(cfg["theme"], "dark")
+        script = os.path.join(claude, "gatekeeper-statusline.py")
+
+        def line():
+            p = subprocess.run([sys.executable, script], input=json.dumps({"cwd": self.proj}), capture_output=True,
+                               text=True, env=self.user_env)
+            return p.stdout
+        self.cli(["set", "PW"], stdin="hunter" + "22x")
+        out = line()
+        self.assertIn("mine", out)
+        self.assertIn("Gatekeeper ON", out)
+        self.assertIn("1 secret", out)
+        self.assertNotIn("hunter", out)
+        self.cli(["disable"])
+        self.assertIn("Gatekeeper OFF", line())
+        self.assertIn("Gatekeeper OFF", self.cli(["statusline"])[1])
+        self.assertEqual(self.cli(["statusline", "remove"])[0], 0)
+        self.assertEqual(json.load(open(settings))["statusLine"]["command"], "echo mine")
+        self.assertFalse(os.path.exists(script))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -37,6 +37,7 @@ Gatekeeper removes those paths without changing how you work. You still paste lo
 - [Harden: Claude Code's own protection as a backstop](#harden-claude-codes-own-protection-as-a-backstop)
 - [See real values yourself](#see-real-values-yourself)
 - [Let something through (allow list)](#let-something-through-allow-list)
+- [See whether it's on](#see-whether-its-on)
 - [Turn it off for a project](#turn-it-off-for-a-project)
 - [Command reference](#command-reference)
 - [Limits: what Gatekeeper does not protect](#limits-what-gatekeeper-does-not-protect)
@@ -263,11 +264,36 @@ If a value isn't secret, start a message with `#guard-allow VALUE` (or run `vaul
 
 `#guard-unallow VALUE` guards it again. The list is `.gatekeeper/guard-allow.txt`. To switch a whole category off: `#guard-protect domains off` (categories: `ips`, `private_ips`, `rds`, `endpoints`, `domains`, `secrets`, `aws_ids`, `public_domains`). To always guard your own domains even when `domains` is off, list them in `.gatekeeper/guard-watch.txt`.
 
+## See whether it's on
+
+**Always visible, in the terminal:** add Gatekeeper to Claude Code's status line, the row at the bottom of the screen. Run once, in your terminal:
+
+```bash
+python3 .gatekeeper/vault.py statusline install
+```
+
+Restart Claude Code. The bottom row then shows the state of the project you're working in:
+
+| Status line | Meaning |
+|---|---|
+| `🔒 Gatekeeper ON · 4 secrets` | the guard is on; 4 values stored in this project's vault |
+| `🔓 Gatekeeper OFF · /gatekeeper:enable` | switched off for this project |
+| `🔒 Gatekeeper on · not set up here` | the guard checks your messages; no `.gatekeeper/` folder yet |
+| `🔓 Gatekeeper OFF (plugin disabled)` | the plugin, or all hooks, are switched off in Claude Code's settings |
+| `⚠ Gatekeeper on · vault damaged` | run `vault.py doctor` |
+
+If you already have a status line, it keeps showing first and Gatekeeper's part is added after it. The indicator reads only Gatekeeper's settings and the number of stored names, never values, and it costs no tokens. `vault.py statusline` prints what it would show; `vault.py statusline remove` takes it out and restores your previous status line. It's installed in `~/.claude/` once and works in every project. Only you can install or remove it.
+
+**Anywhere, including VS Code and the desktop app:** type `/gatekeeper:status`. Claude replies with 🔒 ON or 🔓 OFF, the mode, how many secrets are stored and which categories are protected. In your own terminal, `python3 .gatekeeper/vault.py status` shows the same.
+
+The status line is a Claude Code terminal feature; if it doesn't appear in your editor's Claude panel, use `/gatekeeper:status` there.
+
 ## Turn it off for a project
 
 ```
 /gatekeeper:disable     guard off; after one confirmation Gatekeeper stays silent
 /gatekeeper:enable      guard back on, with your previous mode
+/gatekeeper:status      show whether it's on
 ```
 
 Or send `#guard-disable` / `#guard-enable`, or run `vault.py disable` / `enable` in your terminal. `vault.py status` shows the state, the categories and the allow list.
@@ -290,6 +316,7 @@ Run in your own terminal, inside the project (`.gatekeeper/vault.py`):
 | `scan FILE\|DIR` | report possible secrets in a file or a whole folder (kinds only) |
 | `rules [init\|add\|check\|test]` | your organisation's rules file |
 | `harden [--sandbox] [--local] [--dry-run]` | add Claude Code's deny rules and sandbox for the protected files |
+| `statusline [install\|remove]` | ON/OFF indicator in Claude Code's status line |
 | `allow` / `unallow VALUE…` | the allow list |
 | `protect [CATEGORY on\|off]` | switch categories |
 | `mode ask\|auto\|manual\|off` | what happens when a message is blocked |
@@ -366,6 +393,7 @@ hooks/hooks.json                  the five hooks
 scripts/vault.py                  vault, detection, hooks, CLI (Python standard library only)
 skills/gatekeeper/                /gatekeeper setup
 skills/disable/, skills/enable/   /gatekeeper:disable, /gatekeeper:enable
+skills/status/                    /gatekeeper:status
 skills/secrets-guard/             rules Claude follows (not a slash command)
 docs/gatekeeper-overview.svg     the overview image at the top of this page
 tests/test_gatekeeper.py          core tests
@@ -375,7 +403,7 @@ tests/test_v23.py                 2.3.0 behaviour: terminal-only commands, fail-
 ```
 
 ```bash
-python3 -m unittest discover -s tests -v        # 269 tests
+python3 -m unittest discover -s tests -v        # 270 tests
 GK_VAULT=~/.claude/plugins/cache/loverobusta-gatekeeper/gatekeeper/<version>/scripts/vault.py \
   python3 -m unittest tests/test_audit.py tests/test_audit_v2.py   # test an installed copy instead
 ```

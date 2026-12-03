@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.4.0 (2026-12-03)
+
+- **See whether Gatekeeper is on.** `vault.py statusline install` adds an indicator to Claude Code's status line: `🔒 Gatekeeper ON · 4 secrets`, `🔓 Gatekeeper OFF`, `not set up here`, `plugin disabled`, or a warning when the vault or settings are damaged. An existing status line keeps showing first; `statusline remove` restores it. It reads only settings and the count of stored names, never values. User-only, like other settings changes.
+- **`/gatekeeper:status`** shows ON/OFF, mode, secret count and protected categories anywhere Claude Code runs, including VS Code and the desktop app.
+
 ## 2.3.0 (2026-12-03)
 
 Security and usability release from a second audit (61 tests, 38 findings). All are fixed; the suite ships as `tests/test_audit_v2.py`, alongside new `tests/test_v23.py`. 269 tests in total.
