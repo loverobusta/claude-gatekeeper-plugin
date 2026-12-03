@@ -1,9 +1,6 @@
-# Gatekeeper: secrets guard and model routing for Claude Code
+# Gatekeeper: secrets guard for Claude Code
 
-Two things every Claude Code project needs, in one plugin:
-
-- **Secrets guard.** The AI only ever sees placeholders like `{{SERVER_IP}}`, never your real server IPs, database endpoints, `.env` values or API keys. Real values are swapped in on your computer when a command runs, and masked again in anything Claude sees.
-- **Model routing.** Each kind of work goes to the right model: research and heavy thinking to **Opus**, building to **Sonnet**, quick questions to **Haiku**. You choose once per project.
+The AI only ever sees placeholders like `{{SERVER_IP}}`, never your real server IPs, database and RDS endpoints, domains, `.env` values or API keys. Messages that contain them are stopped before Claude sees them. Real values are swapped in on your computer when a command runs, masked again in anything Claude reads, and shown to you on screen.
 
 Extracted from [PRD Writer](https://github.com/loverobusta/prd-plugin) so it works in any project, PRD or not.
 
@@ -27,7 +24,7 @@ Start a new session and run:
 /gatekeeper
 ```
 
-It sets the project up (it creates `.gatekeeper/` and adds git-ignore rules) and immediately asks which models to use for research, building and quick questions. The credentials guard watches your messages from the moment the plugin is installed. Gatekeeper only creates `.gatekeeper/` in a project when you run `/gatekeeper` there or when the guard first catches a credential, so projects where you never use it stay untouched. Run `/gatekeeper` again any time to change the models. To update later: `claude plugin marketplace update loverobusta-gatekeeper` then `claude plugin update gatekeeper@loverobusta-gatekeeper`.
+It sets the project up: it creates `.gatekeeper/` and adds git-ignore rules. The credentials guard watches your messages from the moment the plugin is installed. Gatekeeper only creates `.gatekeeper/` in a project when you run `/gatekeeper` there or when the guard first catches a credential, so projects where you never use it stay untouched. To update later: `claude plugin marketplace update loverobusta-gatekeeper` then `claude plugin update gatekeeper@loverobusta-gatekeeper`.
 
 **Turn it on for a whole team:** commit this to the project's `.claude/settings.json`:
 
@@ -172,7 +169,7 @@ Run these in Claude Code at any time:
 /gatekeeper:enable      ← guard back on, with the mode you had before
 ```
 
-The same works with tags (`#guard-disable` / `#guard-enable`) or from your terminal (`python3 .gatekeeper/vault.py disable` / `enable`). `python3 .gatekeeper/vault.py status` shows whether it's on, which categories are protected, and the allow list. Switching the guard off doesn't change model routing.
+The same works with tags (`#guard-disable` / `#guard-enable`) or from your terminal (`python3 .gatekeeper/vault.py disable` / `enable`). `python3 .gatekeeper/vault.py status` shows whether it's on, which categories are protected, and the allow list.
 
 ### Vault commands
 
@@ -185,34 +182,12 @@ python3 .gatekeeper/vault.py import .env        # move an existing .env into the
 python3 .gatekeeper/vault.py reveal notes.md    # notes.revealed.md with real values, for your eyes
 python3 .gatekeeper/vault.py remove DB_HOST
 python3 .gatekeeper/vault.py mode auto          # ask | auto | manual | off
-python3 .gatekeeper/vault.py doctor             # check pop-up, auto-send, permissions, routing
+python3 .gatekeeper/vault.py doctor             # check pop-up, auto-send and permissions
 ```
 
-Claude uses `run`, `render`, `import`, `mask`, `scan` and `models`. None of them print values. `.gatekeeper/` is created only when you run `/gatekeeper` or the guard first catches a credential. Once it exists, the session-start hook keeps the project's copy of `vault.py` in step with the installed plugin version.
+Claude uses `run`, `render`, `import`, `mask` and `scan`. None of them print values. `.gatekeeper/` is created only when you run `/gatekeeper` or the guard first catches a credential. Once it exists, the session-start hook keeps the project's copy of `vault.py` in step with the installed plugin version.
 
 Fine-tuning: see "Un-gatekeep a domain, endpoint or IP" above.
-
-## Model routing
-
-Run `/gatekeeper` and Claude asks four quick questions (selectable options) straight away, then saves the answers in `.gatekeeper/config.json`. Routing then works silently in the background. Until you run it, routing is off.
-
-| Kind of work | Examples | Default |
-|---|---|---|
-| Research / heavy | comparing services, architecture, schema design, hard bugs, long docs | **Opus** |
-| Execute / build | coding a defined task, running tests, wiring the database | **Sonnet** |
-| Quick question | "what's a junction table?", "where is login handled?" | **Haiku** |
-
-- **Auto mode** (default): each task goes to a helper on your chosen model: `gatekeeper:researcher`, `gatekeeper:builder` or `gatekeeper:quick`. Your main session doesn't need to switch.
-- **Suggest mode**: everything stays in your session, and Claude suggests `/model opus` or `/model sonnet` when a big task doesn't fit the current model.
-- **Off**: no routing.
-
-Say "change models" to choose again, or set it directly:
-
-```bash
-python3 .gatekeeper/vault.py models set research=opus execute=sonnet quick=haiku mode=auto
-python3 .gatekeeper/vault.py models          # show
-python3 .gatekeeper/vault.py models reset    # ask again
-```
 
 ## What Gatekeeper runs, stores and sends
 
@@ -222,7 +197,7 @@ python3 .gatekeeper/vault.py models reset    # ask again
 
 | Hook | What it does |
 |---|---|
-| `SessionStart` | Creates nothing. If the project already has `.gatekeeper/`, it keeps the project's copy of `vault.py` up to date. It tells Claude the guard status, the placeholder **names** (never values) and the model-routing choice. |
+| `SessionStart` | Creates nothing. If the project already has `.gatekeeper/`, it keeps the project's copy of `vault.py` up to date. It tells Claude the guard status and the placeholder **names** (never values). |
 | `UserPromptSubmit` | Scans each message you send. If it contains a credential, it blocks the message before Claude sees it and stores the value in the local vault. |
 | `PreToolUse` | Denies Claude's tool calls that would read secret files (`.env`, `.gatekeeper/vault.json`, `*.revealed.*`, keys), dump environment variables, or contain a real vault value. |
 | `MessageDisplay` | Shows you Claude's replies with the real values filled in, on your screen only. Claude Code keeps the original text, with placeholders, in the transcript and in what Claude sees. Switch off with `vault.py showreal off`. |
@@ -261,21 +236,19 @@ python3 .gatekeeper/vault.py models reset    # ask again
 
 PRD Writer 1.6.0 still contains its own copy of the guard (in `.prd/`). Don't enable both in the same project, or every message with a credential is checked twice. Use either PRD Writer's built-in guard or this plugin.
 
+Model routing (Opus for research, Sonnet for building, Haiku for quick questions) was removed from Gatekeeper in 2.0.0. It's still part of PRD Writer and [Gatekeeper Lite](https://github.com/loverobusta/gatekeeper-lite).
+
 ## Repository layout
 
 ```
 .claude-plugin/plugin.json        plugin manifest
 .claude-plugin/marketplace.json   marketplace "loverobusta-gatekeeper"
 hooks/hooks.json                  SessionStart, UserPromptSubmit, PreToolUse
-scripts/vault.py                  vault, guard hooks, run/render/reveal, model-routing config
-skills/gatekeeper/SKILL.md        /gatekeeper: setup + model-routing questions
+scripts/vault.py                  vault, guard hooks, run/render/reveal
+skills/gatekeeper/SKILL.md        /gatekeeper: setup
 skills/disable/SKILL.md           /gatekeeper:disable
 skills/enable/SKILL.md            /gatekeeper:enable
 skills/secrets-guard/SKILL.md     rules Claude follows with placeholders (not a slash command)
-skills/model-routing/SKILL.md     ask once, classify, route (not a slash command)
-agents/researcher.md              Opus helper
-agents/builder.md                 Sonnet helper
-agents/quick.md                   Haiku helper
 tests/test_gatekeeper.py          python3 -m unittest discover -s tests
 ```
 

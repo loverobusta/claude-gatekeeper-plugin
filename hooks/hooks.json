@@ -1,5 +1,5 @@
 {
-  "description": "Gatekeeper: stops credentials in your messages before Claude sees them, keeps the agent out of secret files, shows you Claude's replies with real values on screen (Claude only sees placeholders), and tells Claude the project's model routing at the start of each session.",
+  "description": "Gatekeeper: stops credentials in your messages before Claude sees them, keeps the agent out of secret files, and shows you Claude's replies with real values on screen (Claude only sees placeholders).",
   "hooks": {
     "SessionStart": [
       {

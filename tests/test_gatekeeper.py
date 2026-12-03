@@ -66,7 +66,7 @@ class GatekeeperTest(unittest.TestCase):
         self.assertEqual(dec("Bash", {"command": "ssh root@78.23.42.3"}), "deny")
         self.assertEqual(dec("Bash", {"command": "python3 .gatekeeper/vault.py reveal x.md"}), "deny")
         self.assertIsNone(dec("Bash", {"command": 'python3 .gatekeeper/vault.py run -- "echo {{SERVER_IP}}"'}))
-        self.assertIsNone(dec("Bash", {"command": "python3 .gatekeeper/vault.py models set mode=auto"}))
+        self.assertIsNone(dec("Bash", {"command": "python3 .gatekeeper/vault.py status"}))
         self.assertIsNone(dec("Bash", {"command": "npm test"}))
 
     def test_run_masks_output(self):
@@ -76,34 +76,17 @@ class GatekeeperTest(unittest.TestCase):
         self.assertNotIn("78.23.42.3", out)
         self.assertEqual(out.count("{{SERVER_IP}}"), 2)
 
-    # -------------------------------------------------------------- routing
-    def test_models_set_show_reset(self):
-        rc, out, _ = self.run_vault(["models"])
-        self.assertIn("not set up", out)
-        rc, out, err = self.run_vault(["models", "set", "research=opus", "build=sonnet", "quick=haiku", "mode=suggest"])
-        self.assertEqual(rc, 0, err)
-        with open(os.path.join(self.proj, ".gatekeeper", "config.json")) as f:
-            cfg = json.load(f)
-        self.assertEqual(cfg["models"], {"research": "opus", "execute": "sonnet", "quick": "haiku", "mode": "suggest"})
-        self.assertIn("mode", cfg)  # guard settings kept in the same file
-        self.assertEqual(self.run_vault(["models", "set", "mode=turbo"])[0], 2)
-        self.run_vault(["models", "reset"])
-        self.assertIn("not set up", self.run_vault(["models"])[1])
-
     def test_session_start_context(self):
         r = self.hook("hook-session", {"source": "startup"})
         ctx = r["hookSpecificOutput"]["additionalContext"]
         self.assertIn("Secrets guard is ON", ctx)
-        self.assertIn("not set up", ctx)
-        self.assertIn("don't route", ctx)
         self.assertIn("Work silently", ctx)
+        self.assertNotIn("routing", ctx.lower())
         # opening a project creates nothing
         self.assertFalse(os.path.exists(os.path.join(self.proj, ".gatekeeper")))
         self.assertFalse(os.path.exists(os.path.join(self.proj, ".gitignore")))
         self.hook("hook-prompt", {"prompt": "ip 78.23.42.3"})
-        self.run_vault(["models", "set", "mode=auto"])
         ctx = self.hook("hook-session", {"source": "startup"})["hookSpecificOutput"]["additionalContext"]
-        self.assertIn("gatekeeper:researcher with model=opus", ctx)
         self.assertIn("{{SERVER_IP}}", ctx)
         self.assertNotIn("78.23.42.3", ctx)
 

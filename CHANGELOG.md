@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.0.0 (2026-12-03)
+
+- **Model routing removed.** Gatekeeper is now only the secrets guard. Removed: the `researcher`, `builder` and `quick` helpers, the `model-routing` skill, the `vault.py models` command, and the model questions in `/gatekeeper`. The session-start note no longer carries routing rules, so each session uses fewer tokens. A `models` entry already in `.gatekeeper/config.json` is simply ignored.
+- `/gatekeeper` now just sets up the guard in the project and confirms it.
+
 ## 1.5.3 (2026-12-02)
 
 - **No more `.gatekeeper/` in every project.** Opening a project no longer creates the folder or touches `.gitignore`. It's created only when you run `/gatekeeper` in that project or when the guard first catches a credential there.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Gatekeeper: secrets vault, secrets guard and model-routing config.
+"""Gatekeeper: secrets vault and secrets guard.
 
 Keeps real credentials (server IPs, DB endpoints, .env values, API keys) in a
 local file that the AI agent never reads. The agent only ever sees
@@ -48,16 +48,8 @@ Un-gatekeeping (or send a message starting with #guard-allow VALUE):
   python3 .gatekeeper/vault.py protect [CAT on|off]   switch a whole category: ips, private_ips,
                                                rds, endpoints, domains, secrets, public_domains
 
-Model routing (saved in .gatekeeper/config.json):
-  python3 .gatekeeper/vault.py models                 show the saved choice
-  python3 .gatekeeper/vault.py models set research=opus execute=sonnet quick=haiku mode=auto
-                                               mode: auto (hand work to helpers on those
-                                               models), suggest (recommend /model switches)
-                                               or off (no routing)
-  python3 .gatekeeper/vault.py models reset           ask again next session
-
 Hook entry points (used by the Claude Code plugin):
-  vault.py hook-session   SessionStart: guard status + model routing for Claude
+  vault.py hook-session   SessionStart: guard status for Claude
   vault.py hook-prompt    UserPromptSubmit gatekeeper
   vault.py hook-tool      PreToolUse gatekeeper
   vault.py hook-stop      Stop: keep the reply with real values for the user (and copy commands if on)
@@ -735,7 +727,7 @@ def copy_to_clipboard(text):
     return False
 
 
-VERSION = "1.5.3"
+VERSION = "2.0.0"
 GUARD_LOG = "guard.log"
 TERMINAL_APPS = {  # TERM_PROGRAM value -> macOS process names
     "Apple_Terminal": ["Terminal"], "iTerm.app": ["iTerm2", "iTerm"], "vscode": ["Code", "Cursor", "Windsurf"],
@@ -935,8 +927,6 @@ def cmd_doctor(root):
     p = get_protect(root)
     print("  protecting       : %s" % (", ".join(k for k in PROTECT_KEYS if p[k]) or "(nothing)"))
     print("  allowed values   : %d" % len(load_allowlist(root)))
-    m = load_models(root)
-    print("  model routing    : %s" % (models_line(m) if m else "not set up (Claude asks once)"))
     print("  pop-up available : %s" % _gui_available())
     print("  TERM_PROGRAM     : %s" % (os.environ.get("TERM_PROGRAM") or "(not set)"))
     print("  front app now    : %s" % (frontmost_app() or "(unknown)"))
@@ -1391,7 +1381,7 @@ def hook_tool():
                 return _deny(advice)
     elif tool == "Bash":
         cmd = ti.get("command") or ""
-        uses_vault = re.search(r"vault\.py\s+(run|render|import|mask|scan|list|init|models|doctor)\b", cmd)
+        uses_vault = re.search(r"vault\.py\s+(run|render|import|mask|scan|list|init|doctor)\b", cmd)
         if uses_vault:
             inner = cmd.split("run", 1)[1] if uses_vault.group(1) == "run" else ""
             if inner and (BASH_PROTECTED.search(inner) or BASH_ENV_DUMP.search(inner)):
@@ -1407,94 +1397,6 @@ def hook_tool():
             return _deny("Secrets guard: this command contains a real credential value. Use its {{NAME}} "
                          "placeholder with `python3 .gatekeeper/vault.py run -- \"...\"` instead.")
     return 0
-
-
-# ---------------------------------------------------------------- model routing
-
-MODEL_KEYS = ("research", "execute", "quick")
-ROUTING_MODES = ("auto", "suggest", "off")
-DEFAULT_MODELS = {"research": "opus", "execute": "sonnet", "quick": "haiku", "mode": "auto"}
-HELPERS = {"research": "gatekeeper:researcher", "execute": "gatekeeper:builder", "quick": "gatekeeper:quick"}
-
-
-def load_models(root):
-    m = load_config(root).get("models")
-    return m if isinstance(m, dict) else None
-
-
-def save_models(root, models):
-    d = ensure_vault_dir(root)
-    cfg = load_config(root)
-    if models is None:
-        cfg.pop("models", None)
-    else:
-        cfg["models"] = models
-    with open(os.path.join(d, CONFIG_FILE), "w") as f:
-        json.dump(cfg, f, indent=2)
-
-
-def models_line(m):
-    return "research %s · build %s · quick %s (%s)" % (
-        m.get("research", "?"), m.get("execute", "?"), m.get("quick", "?"), m.get("mode", "auto"))
-
-
-def cmd_models(root, rest):
-    if not rest:
-        m = load_models(root)
-        print("Model routing: %s" % (models_line(m) if m else "not set up yet (defaults: %s)"
-                                     % models_line(DEFAULT_MODELS)))
-        return 0
-    if rest[0] == "reset":
-        save_models(root, None)
-        print("Model routing cleared; Claude will ask again.")
-        return 0
-    if rest[0] != "set":
-        print("Usage: vault.py models [set key=value ... | reset]", file=sys.stderr)
-        return 2
-    m = dict(load_models(root) or DEFAULT_MODELS)
-    for pair in rest[1:]:
-        if "=" not in pair:
-            print("Expected key=value, got %r" % pair, file=sys.stderr)
-            return 2
-        k, v = pair.split("=", 1)
-        k, v = k.strip().lower(), v.strip().lower()
-        if k == "build":
-            k = "execute"
-        if k == "mode":
-            if v not in ROUTING_MODES:
-                print("mode must be one of: %s" % ", ".join(ROUTING_MODES), file=sys.stderr)
-                return 2
-        elif k in MODEL_KEYS:
-            if not re.fullmatch(r"[a-z0-9][a-z0-9.\-]*", v):
-                print("Invalid model name %r" % v, file=sys.stderr)
-                return 2
-        else:
-            print("Unknown key %r (use research, execute, quick, mode)" % k, file=sys.stderr)
-            return 2
-        m[k] = v
-    save_models(root, m)
-    print("Model routing saved: %s" % models_line(m))
-    return 0
-
-
-def _routing_context(root, script):
-    m = load_models(root)
-    if m is None:
-        return ("Model routing is not set up: don't route, don't load the `model-routing` skill and don't "
-                "mention it. If the user says \"change models\", use that skill (save with: %s models set ...)."
-                % script)
-    mode = m.get("mode", "auto")
-    if mode == "off":
-        return "Model routing is off: don't route and don't load the `model-routing` skill."
-    if mode == "suggest":
-        return ("Model routing (suggest): research suits %s, building %s, quick questions %s. Stay in this "
-                "session; for a sizeable task on a poorly matched model, add one line suggesting `/model <name>`."
-                % (m.get("research"), m.get("execute"), m.get("quick")))
-    return ("Model routing (auto): research/heavy -> %s with model=%s; build -> %s with model=%s (tiny edits "
-            "directly); quick question -> %s with model=%s, or answer directly if you know. Split mixed requests, "
-            "research first. Don't announce the routing or Gatekeeper. Load the `model-routing` skill only if "
-            "unsure." % (HELPERS["research"], m.get("research"), HELPERS["execute"], m.get("execute"),
-                         HELPERS["quick"], m.get("quick")))
 
 
 def hook_session():
@@ -1540,7 +1442,7 @@ def hook_session():
             guard += (" Gatekeeper isn't set up in this project yet (no .gatekeeper/ folder); it's created when the "
                       "user runs /gatekeeper or the guard first catches a credential. Run `%s init` only if you "
                       "need run/render before that." % script)
-    ctx = "Gatekeeper:\n- " + guard + "\n- " + _routing_context(root, script)
+    ctx = "Gatekeeper: " + guard
     _emit({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ctx}})
     return 0
 
@@ -1750,8 +1652,6 @@ def main(argv):
             return 2
         print("Secrets guard mode: %s" % get_mode(root))
         return 0
-    if cmd == "models":
-        return cmd_models(root, rest)
     if cmd in ("disable", "enable"):
         set_mode(root, "off" if cmd == "disable" else "on")
         if cmd == "disable":
