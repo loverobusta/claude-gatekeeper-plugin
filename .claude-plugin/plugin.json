@@ -5,8 +5,8 @@
   "author": {
     "name": "loverobusta"
   },
-  "homepage": "https://github.com/loverobusta/gatekeeper-plugin",
-  "repository": "https://github.com/loverobusta/gatekeeper-plugin",
+  "homepage": "https://github.com/loverobusta/claude-gatekeeper-plugin",
+  "repository": "https://github.com/loverobusta/claude-gatekeeper-plugin",
   "license": "MIT",
   "keywords": [
     "secrets",

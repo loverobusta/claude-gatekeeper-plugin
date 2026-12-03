@@ -48,11 +48,13 @@ Gatekeeper removes those paths without changing how you work. You still paste lo
 ## Install
 
 ```bash
-claude plugin marketplace add loverobusta/gatekeeper-plugin
+claude plugin marketplace add loverobusta/claude-gatekeeper-plugin
 claude plugin install gatekeeper@loverobusta-gatekeeper
 ```
 
-Inside a Claude Code session the same works with `/plugin marketplace add loverobusta/gatekeeper-plugin` and `/plugin install gatekeeper@loverobusta-gatekeeper`. Restart Claude Code afterwards.
+**Already installed from the old repo name (`loverobusta/gatekeeper-plugin`)?** Nothing to do: GitHub redirects the old address, and the install name stays `gatekeeper@loverobusta-gatekeeper`. To point your machine at the new name, run `claude plugin marketplace remove loverobusta-gatekeeper`, then the two commands above.
+
+Inside a Claude Code session the same works with `/plugin marketplace add loverobusta/claude-gatekeeper-plugin` and `/plugin install gatekeeper@loverobusta-gatekeeper`. Restart Claude Code afterwards.
 
 **Requirements:** `python3` on your PATH (preinstalled on macOS and most Linux machines). Claude Code 2.1.152 or later for real values on screen.
 
@@ -61,7 +63,7 @@ Inside a Claude Code session the same works with `/plugin marketplace add lovero
 ```json
 {
   "extraKnownMarketplaces": {
-    "loverobusta-gatekeeper": { "source": { "source": "github", "repo": "loverobusta/gatekeeper-plugin" } }
+    "loverobusta-gatekeeper": { "source": { "source": "github", "repo": "loverobusta/claude-gatekeeper-plugin" } }
   },
   "enabledPlugins": { "gatekeeper@loverobusta-gatekeeper": true }
 }
