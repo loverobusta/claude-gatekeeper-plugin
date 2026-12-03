@@ -157,5 +157,13 @@ class V23(unittest.TestCase):
         self.assertFalse(os.path.exists(script))
 
 
+    def test_existence_checks_on_gatekeeper_folder_allowed(self):
+        ok = "if [ -f .gatekeeper/vault.py ]; then python3 .gatekeeper/vault.py status; else ls -d .gatekeeper; fi"
+        self.assertIsNone(self.tool("Bash", {"command": ok}))
+        for bad in ("if true; then cat .gatekeeper/vault.json; fi", "{ cat .gatekeeper/config.json; }",
+                    "ls .gatekeeper; cat .gatekeeper/vault.json"):
+            self.assertEqual(self.tool("Bash", {"command": bad}), "deny", bad)
+
+
 if __name__ == "__main__":
     unittest.main()

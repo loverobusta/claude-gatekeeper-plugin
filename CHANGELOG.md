@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.4.1 (2026-12-03)
+
+- Found testing in VS Code: checking whether Gatekeeper is set up (`[ -f .gatekeeper/vault.py ]`, `test -d .gatekeeper`, `ls .gatekeeper`) is no longer blocked; these only look at file names. Reading or writing anything inside `.gatekeeper/` is still denied.
+- Shell keywords (`if`, `then`, `do`, `{`, `!`) no longer hide the command after them from the check.
+
 ## 2.4.0 (2026-12-03)
 
 - **See whether Gatekeeper is on.** `vault.py statusline install` adds an indicator to Claude Code's status line: `🔒 Gatekeeper ON · 4 secrets`, `🔓 Gatekeeper OFF`, `not set up here`, `plugin disabled`, or a warning when the vault or settings are damaged. An existing status line keeps showing first; `statusline remove` restores it. It reads only settings and the count of stored names, never values. User-only, like other settings changes.

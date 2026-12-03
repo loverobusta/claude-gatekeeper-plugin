@@ -1238,7 +1238,7 @@ def copy_to_clipboard(text):
     return False
 
 
-RELEASE = "2.4.0"  # keep equal to .claude-plugin/plugin.json (a test checks it)
+RELEASE = "2.4.1"  # keep equal to .claude-plugin/plugin.json (a test checks it)
 
 
 def _plugin_version():
@@ -2000,6 +2000,9 @@ SEGMENT_SPLIT = re.compile(r"\|\||&&|[;|&\n]")
 CMD_PREFIXES = {"env", "command", "exec", "nice", "nohup", "time", "sudo", "doas", "stdbuf", "timeout", "ionice",
                 "caffeinate", "noglob"}
 NESTED_SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "fish", "ash", "busybox"}
+SHELL_KEYWORDS = {"if", "then", "else", "elif", "fi", "do", "done", "while", "until", "!", "{", "}", "(", ")",
+                  "time"}
+NAME_ONLY_CMDS = {"[", "[[", "test", "ls", "stat", "dirname", "basename"}
 PYTHON_RE = re.compile(r"^(?:python|python3|python3\.\d+|pypy3?)$")
 
 
@@ -2222,7 +2225,7 @@ def _strip_prefixes(raw):
     k = 0
     while k < len(raw):
         t = raw[k]
-        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t):
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t) or t in SHELL_KEYWORDS:
             k += 1
         elif os.path.basename(t) in CMD_PREFIXES and k + 1 < len(raw):
             k += 1
@@ -2446,6 +2449,10 @@ def check_command(root, cmd, cwd, rendered, vault, depth=0):
                 skip = True
                 continue
             checked.append(t)
+        if name in NAME_ONLY_CMDS:
+            # `[ -f .gatekeeper/vault.py ]`, `test -d .gatekeeper`, `ls .gatekeeper`: these only look at whether
+            # files exist and what they're called, never at their contents.
+            checked = [t for t in checked if not (VAULT_DIR in [p.lower() for p in _path_parts(t)])]
         for tok in _shell_tokens(" ".join(shlex.quote(t) for t in checked)):
             if is_guard_config_path(tok, cwd):
                 return CONFIG_MSG
