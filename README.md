@@ -24,7 +24,16 @@ Start a new session and run:
 /gatekeeper
 ```
 
-It sets the project up: it creates `.gatekeeper/` and adds git-ignore rules. The credentials guard watches your messages from the moment the plugin is installed. Gatekeeper only creates `.gatekeeper/` in a project when you run `/gatekeeper` there or when the guard first catches a credential, so projects where you never use it stay untouched. To update later: `claude plugin marketplace update loverobusta-gatekeeper` then `claude plugin update gatekeeper@loverobusta-gatekeeper`.
+It sets the project up: it creates `.gatekeeper/` and adds git-ignore rules. The credentials guard watches your messages from the moment the plugin is installed. Gatekeeper only creates `.gatekeeper/` in a project when you run `/gatekeeper` there or when the guard first catches a credential, so projects where you never use it stay untouched.
+
+**Upgrade to the latest version:**
+
+```bash
+claude plugin marketplace update loverobusta-gatekeeper
+claude plugin update gatekeeper@loverobusta-gatekeeper
+```
+
+Or inside a session: `/plugin marketplace update loverobusta-gatekeeper`, then `/plugin` and update Gatekeeper. Restart Claude Code afterwards. Check your version with `claude plugin list`. For auto-update, see [Update](#update).
 
 **Turn it on for a whole team:** commit this to the project's `.claude/settings.json`:
 
