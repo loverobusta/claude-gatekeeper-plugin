@@ -727,7 +727,7 @@ def copy_to_clipboard(text):
     return False
 
 
-VERSION = "2.0.0"
+VERSION = "2.0.1"
 GUARD_LOG = "guard.log"
 TERMINAL_APPS = {  # TERM_PROGRAM value -> macOS process names
     "Apple_Terminal": ["Terminal"], "iTerm.app": ["iTerm2", "iTerm"], "vscode": ["Code", "Cursor", "Windsurf"],

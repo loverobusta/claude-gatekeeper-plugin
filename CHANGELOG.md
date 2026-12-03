@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.1 (2026-12-03)
+
+- README: a full **Uninstall** section. It covers saving your secrets first, removing the plugin and marketplace, cleaning `.gatekeeper/`, revealed files and `.gitignore` in each project, team settings, and macOS permissions.
+
 ## 2.0.0 (2026-12-03)
 
 - **Model routing removed.** Gatekeeper is now only the secrets guard. Removed: the `researcher`, `builder` and `quick` helpers, the `model-routing` skill, the `vault.py models` command, and the model questions in `/gatekeeper`. The session-start note no longer carries routing rules, so each session uses fewer tokens. A `models` entry already in `.gatekeeper/config.json` is simply ignored.

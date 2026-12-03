@@ -221,7 +221,7 @@ Fine-tuning: see "Un-gatekeep a domain, endpoint or IP" above.
 
 **What Claude and Anthropic see.** Messages the guard blocks are never sent to Claude. Claude sees placeholders such as `{{SERVER_IP}}`. Claude Code keeps its own local transcript files on your computer.
 
-**Removing it.** Uninstall the plugin with `claude plugin uninstall gatekeeper@loverobusta-gatekeeper`, then delete the project's `.gatekeeper/` folder and the Gatekeeper lines in `.gitignore`.
+**Removing it:** see [Uninstall](#uninstall).
 
 ## Where the protection applies
 
@@ -237,6 +237,65 @@ Fine-tuning: see "Un-gatekeep a domain, endpoint or IP" above.
 PRD Writer 1.6.0 still contains its own copy of the guard (in `.prd/`). Don't enable both in the same project, or every message with a credential is checked twice. Use either PRD Writer's built-in guard or this plugin.
 
 Model routing (Opus for research, Sonnet for building, Haiku for quick questions) was removed from Gatekeeper in 2.0.0. It's still part of PRD Writer and [Gatekeeper Lite](https://github.com/loverobusta/gatekeeper-lite).
+
+## Uninstall
+
+**Only want it off for a while?** Run `/gatekeeper:disable` in a project instead; `/gatekeeper:enable` brings it back.
+
+### 1. Keep any secrets you still need
+
+Each project's `.gatekeeper/vault.json` holds the real values you stored. Deleting the folder deletes them. To see them first, run this in your own terminal inside the project:
+
+```bash
+python3 .gatekeeper/vault.py list            # names only
+python3 .gatekeeper/vault.py reveal FILE     # write FILE.revealed.<ext> with real values filled in
+```
+
+Or open `.gatekeeper/vault.json` in a text editor and copy what you need, for example into your password manager or an untracked `.env`.
+
+### 2. Remove the plugin from Claude Code
+
+```bash
+claude plugin uninstall gatekeeper@loverobusta-gatekeeper
+claude plugin marketplace remove loverobusta-gatekeeper
+```
+
+Or, inside Claude Code: `/plugin` → **Manage plugins** → **gatekeeper** → **Uninstall**. Then restart Claude Code, or quit and reopen the Claude desktop app. The hooks, skills and the plugin's own files in `~/.claude/plugins/` are removed.
+
+If your team turned it on through a project's `.claude/settings.json`, also delete the `"gatekeeper@loverobusta-gatekeeper": true` line under `enabledPlugins` and the `loverobusta-gatekeeper` entry under `extraKnownMarketplaces`. Otherwise Claude Code offers to install it again.
+
+### 3. Clean up each project
+
+Uninstalling doesn't touch your project folders. In each project where Gatekeeper was used:
+
+```bash
+rm -rf .gatekeeper                      # vault, settings, log (step 1 first!)
+find . -name "*.revealed.*" -not -path "./node_modules/*"   # list revealed copies, then delete them
+```
+
+In the project's `.gitignore`, delete the block Gatekeeper added:
+
+```
+# Gatekeeper secrets guard
+.gatekeeper/vault.json
+*.revealed.*
+.env
+.env.*
+!.env.example
+!.env.template
+```
+
+Keep the `.env` lines if your project still uses `.env` files; they stop them from being committed. If you used `vault.py import .env`, the `.env.template` it created is yours to keep or delete.
+
+To find every project with a `.gatekeeper/` folder on your computer:
+
+```bash
+find ~ -type d -name .gatekeeper -prune 2>/dev/null
+```
+
+### 4. Optional: remove the macOS permissions
+
+If you allowed auto-send, you can switch the app off again in **System Settings → Privacy & Security → Accessibility** and under **Automation → System Events**. The app is your terminal, or **Claude** for the desktop app. Only do this if nothing else needs that permission.
 
 ## Repository layout
 
