@@ -52,6 +52,15 @@ claude plugin marketplace add loverobusta/claude-gatekeeper-plugin
 claude plugin install gatekeeper@loverobusta-gatekeeper
 ```
 
+### Update to the latest version
+
+```bash
+claude plugin marketplace update loverobusta-gatekeeper
+claude plugin update gatekeeper@loverobusta-gatekeeper
+```
+
+Restart Claude Code afterwards, then check the version with `claude plugin list` (or `python3 .gatekeeper/vault.py version` in a project). Inside a session: `/plugin marketplace update loverobusta-gatekeeper`, then update Gatekeeper from `/plugin`. To get updates automatically, see [Update](#update).
+
 **Already installed from the old repo name (`loverobusta/gatekeeper-plugin`)?** Nothing to do: GitHub redirects the old address, and the install name stays `gatekeeper@loverobusta-gatekeeper`. To point your machine at the new name, run `claude plugin marketplace remove loverobusta-gatekeeper`, then the two commands above.
 
 Inside a Claude Code session the same works with `/plugin marketplace add loverobusta/claude-gatekeeper-plugin` and `/plugin install gatekeeper@loverobusta-gatekeeper`. Restart Claude Code afterwards.
