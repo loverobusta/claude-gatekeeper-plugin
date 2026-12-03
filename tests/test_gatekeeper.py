@@ -22,7 +22,7 @@ class GatekeeperTest(unittest.TestCase):
         self.env = dict(os.environ)
         for k in ("CLAUDE_PROJECT_DIR", "GATEKEEPER_TEST_CHOICE"):
             self.env.pop(k, None)
-        self.env.update({"GATEKEEPER_NO_DIALOG": "1", "GATEKEEPER_NO_AUTOSEND": "1"})
+        self.env.update({"GATEKEEPER_TESTING": "1", "GATEKEEPER_NO_DIALOG": "1", "GATEKEEPER_NO_AUTOSEND": "1"})
 
     def run_vault(self, args, stdin=None, env=None):
         p = subprocess.run([sys.executable, VAULT] + args, input=stdin, capture_output=True, text=True,

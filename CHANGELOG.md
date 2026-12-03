@@ -1,5 +1,42 @@
 # Changelog
 
+## 2.3.0 (2026-12-03)
+
+Security and usability release from a second audit (61 tests, 38 findings). All are fixed; the suite ships as `tests/test_audit_v2.py`, alongside new `tests/test_v23.py`. 269 tests in total.
+
+**Fails closed.** Every hook now catches any error and blocks the message or denies the tool call with the reason. A corrupt `vault.json` used to crash the prompt hook, which Claude Code treats as "carry on", so the message with the real value was sent.
+
+**User-only commands need the user.** `mode`, `allow`, `protect`, `remove`, `reveal`, `last`, `rules`, `showreal`, `autoreveal`, `harden` and `disable` now refuse to run without an interactive terminal, so a quoted (`vault.py 'mode' off`), substituted (`$(echo …)`) or copied (`cp vault.py x.py`) call fails as well. The hook also parses commands into real shell tokens and recognises the helper only by position.
+
+**Tool guard**
+- Checks every tool (matcher `.*`): MCP tools can't receive a secret file's path, and no tool argument may carry a stored value.
+- Segments that merely mention `vault.py` are checked like any other (`cat .env vault.py list`, `cat .env # vault.py list`).
+- Strings run by `bash -c`, `sh -c`, `eval`, `su -c` and `vault.py run` are checked recursively; wrappers (`sudo`, `timeout`, `env`, `nice`…) are looked through.
+- Recursive readers over folders with secret files are denied unless they exclude them: `grep -r`, `rg --hidden`, `find -exec`, `find | xargs`, `tar`, `zip`, `rsync -a`, `cp -r`, `git add -A` when a secret isn't git-ignored.
+- Symlinks to secret files are followed.
+- The plugin's own code, `~/.claude/plugins/`, and Claude Code's settings files can't be written (`disableAllHooks`, `enabledPlugins`).
+- `render` refuses a secret file as its template; `mask` refuses `.env` and rendered files.
+- `export -p`, `declare -x` and bare `set` count as environment dumps.
+- Commands and files mentioning `GATEKEEPER_TESTING` or `.gatekeeper/` are denied.
+
+**`run`** exports only the secrets a command names, and masks reversed values plus any base64 or hex word that decodes to text containing a value.
+
+**Usability (fewer false alarms)**
+- Ordinary words in the vault (`admin`, `grazy`, `app`) are no longer enforced in messages and code; they're still masked in `run` output, and `set`/`import` say which values count as ordinary. Distinctive values are matched as whole words.
+- "the token is base64-encoded", "the secret is process.env.JWT_SECRET", "the password is bcrypt-hashed", `event.target.id`, `order.customer.id`, `Array.prototype.at` and `test@test.com` pass.
+- File content may contain documentation addresses (`192.0.2.x`, `198.51.100.x`, `203.0.113.x`, `2001:db8::`), public DNS resolvers and connection-string templates (`<user>:<password>`). Example hosts (`cluster0.example.mongodb.net`, `*.test`) pass everywhere.
+- `grep -r … --exclude='.env*'` and `git add -A` with a proper `.gitignore` are allowed.
+
+**Robustness**
+- `config.json` is written atomically; a damaged one is copied aside and read as the safe default (guard on). Rendered files are tracked in `.gatekeeper/rendered.txt`, so a damaged config can't expose them.
+- Allow list: region- and service-wide cloud suffixes (`eu-west-1.rds.amazonaws.com`, `compute-1.amazonaws.com`) and country suffixes (`com.ng`) are refused; IPv6 ranges work.
+
+**New**
+- `vault.py harden [--sandbox] [--local] [--dry-run]` writes Claude Code's permission deny rules (and optionally the Bash sandbox with `.env` and `.gatekeeper/` unreadable) for the files Gatekeeper protects: an OS-level backstop for scripts Claude writes and runs.
+- S3 buckets (`s3://…`, `arn:aws:s3:::…`) are caught as `{{S3_BUCKET}}`.
+- `doctor` reports a corrupt vault or config, ordinary-word vault values, rendered files and whether the project is hardened.
+- README: overview image, "Why it matters", hardening, updated rules and limits.
+
 ## 2.2.0 (2026-12-03)
 
 Security release from a 168-test audit. All 37 findings are fixed, and the audit suite now ships as `tests/test_audit.py`.

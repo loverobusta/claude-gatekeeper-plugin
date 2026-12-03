@@ -1,13 +1,30 @@
 # Gatekeeper: secrets guard for Claude Code
 
+![Gatekeeper overview: without it, real hosts and .env values reach the model; with it, Claude sees placeholders, four protection layers, coverage and measured results](docs/gatekeeper-overview.svg)
+
 Claude only ever sees placeholders like `{{SERVER_IP}}`, never your real server IPs, database and RDS endpoints, Redis and load-balancer hosts, AWS account IDs, domains, `.env` values or API keys.
 
 - **Your messages** are checked before Claude sees them. A credential stops the message, goes into a local vault, and the message is resent with a placeholder.
-- **Claude's tool calls** are checked before they run. Claude can't read secret files, can't type real values into commands or files, and can't switch the guard off.
+- **Claude's tool calls** are checked before they run, every tool including MCP tools. Claude can't read secret files, can't type real values into commands or files, and can't switch the guard off.
 - **Commands** that need a secret run through `vault.py run`. The real value is filled in on your computer, and the output is masked again before Claude reads it.
 - **You** still see real values: on screen in Claude's replies, with `#guard-reveal`, or in your own terminal.
 
 Everything runs locally. Gatekeeper makes no network requests.
+
+## Why it matters
+
+When you debug with an AI agent, credentials leak in ordinary ways: you paste an error log with a database host, the agent runs `cat .env` to understand a config, or it writes a real IP into a test. Each of those sends the value to the model and often into code, commits and chat history. Rotating a leaked database password or API key is slow and easy to forget.
+
+Gatekeeper removes those paths without changing how you work. You still paste logs and ask questions. Claude still runs real commands against real servers. The only difference is that the real values never enter the conversation.
+
+| | Without Gatekeeper | With Gatekeeper |
+|---|---|---|
+| You paste a log with a DB host or IP | sent to the model as-is | stopped, saved locally, resent as `{{RDS_ENDPOINT}}` |
+| Claude reads `.env` or greps the project | allowed | denied, including globs, symlinks, `bash -c`, `find -exec`, `tar` |
+| Claude writes a real value into code or a command | allowed | denied |
+| Claude calls the real API to debug | needs the real key in chat | `vault.py run` fills it in on your machine, masks the output |
+| Claude turns protections off | possible | user-only: needs your terminal |
+| A script Claude writes opens `.env` | possible | blocked at OS level after `vault.py harden --sandbox` |
 
 ## Contents
 
@@ -17,6 +34,7 @@ Everything runs locally. Gatekeeper makes no network requests.
 - [What gets gatekept](#what-gets-gatekept)
 - [Your organisation's rules file](#your-organisations-rules-file)
 - [What Claude can and can't do](#what-claude-can-and-cant-do)
+- [Harden: Claude Code's own protection as a backstop](#harden-claude-codes-own-protection-as-a-backstop)
 - [See real values yourself](#see-real-values-yourself)
 - [Let something through (allow list)](#let-something-through-allow-list)
 - [Turn it off for a project](#turn-it-off-for-a-project)
@@ -56,7 +74,15 @@ Inside a Claude Code session the same works with `/plugin marketplace add lovero
    ```bash
    python3 .gatekeeper/vault.py rules init     # creates gatekeeper.rules, then edit it
    ```
-3. Work as usual. Paste an IP, endpoint or key and Gatekeeper takes it from there.
+3. Recommended: add Claude Code's own OS-level protection for the same files, in your terminal:
+   ```bash
+   python3 .gatekeeper/vault.py harden --sandbox
+   ```
+4. Optional: find secrets already hard-coded in your source files (Claude can read those):
+   ```bash
+   python3 .gatekeeper/vault.py scan .
+   ```
+5. Work as usual. Paste an IP, endpoint or key and Gatekeeper takes it from there.
 
 ## How a blocked message works
 
@@ -108,12 +134,14 @@ All categories are on by default, per project:
 | `ips` | Public IPv4 and IPv6 addresses (`78.23.42.3`, `2401:4900:1c2a::5`, defanged `78[.]23[.]42[.]3`) | `{{SERVER_IP}}` |
 | `private_ips` | `10.x`, `172.16–31.x`, `192.168.x` | `{{PRIVATE_IP}}` |
 | `rds` | Database hosts: RDS, Aurora, ElastiCache, MongoDB Atlas, Azure, Supabase, Neon and others; any host you call a database (`my db is x.y.com`); anything on a database port (`:5432`) | `{{RDS_ENDPOINT}}`, `{{DB_HOST}}` |
-| `endpoints` | The host in any URL (`https://{{ENDPOINT}}/v1/orders`, the path stays visible), SSH targets, hosts with a cloud region (`eu-west-1`) | `{{ENDPOINT}}`, `{{SERVER_HOST}}` |
+| `endpoints` | The host in any URL (`https://{{ENDPOINT}}/v1/orders`, the path stays visible), SSH targets, hosts with a cloud region (`eu-west-1`), S3 buckets (`s3://…`, `arn:aws:s3:::…`) | `{{ENDPOINT}}`, `{{SERVER_HOST}}`, `{{S3_BUCKET}}` |
 | `domains` | Other domain names, including company email domains (`jane@acmecorp.in`) | `{{DOMAIN}}` |
 | `aws_ids` | AWS account IDs in ARNs, ECR registry hosts and after "account id" | `{{AWS_ACCOUNT_ID}}` |
 | `secrets` | Passwords (`DB_PASSWORD=…`, `my password is …`), API keys (`X-Api-Key: …`), `Authorization: Bearer …`, credential URLs, OpenAI/Anthropic/AWS/GitHub/GitLab/Slack/Google/Stripe tokens, JWTs, private keys | `{{DB_PASSWORD}}`, `{{BEARER_TOKEN}}`… |
 
-**Never gatekept:** `localhost`, `127.0.0.1`, version numbers (`version 1.2.3.4`), file names (`index.ts`), code (`req.body`, `process.env.DB_HOST`), placeholders and `${VARS}`, well-known public sites and their `www.`/`docs.`/`console.` pages (github.com, docs.aws.amazon.com, …), and public email providers (gmail.com, outlook.com, …). Anything already in your vault is always caught, including 3-character values as whole words.
+**Never gatekept:** `localhost`, `127.0.0.1`, version numbers (`version 1.2.3.4`), file names (`index.ts`), code (`req.body`, `process.env.DB_HOST`, `event.target.id`, `Array.prototype.at`), descriptions ("the token is base64-encoded", "the password is bcrypt-hashed"), placeholders and `${VARS}`, templates (`mongodb://<user>:<password>@…`), example and test addresses (`example.com`, `test@test.com`, `*.test`, `cluster0.example.mongodb.net`), well-known public DNS resolvers (`8.8.8.8`, `1.1.1.1`), well-known public sites and their `www.`/`docs.`/`console.` pages, and public email providers.
+
+**Values in your vault** are always caught when they are distinctive (they contain digits, symbols or mixed case, or are 12+ characters), matched as whole words. Ordinary words such as `admin`, `postgres` or your project name are **not** enforced in messages and code, because that would block normal work (a vault value `admin` would block `adminRoutes` and every path containing your project folder). They are still masked in `run` output, and `set`/`import` tell you which values count as ordinary.
 
 ## Your organisation's rules file
 
@@ -162,15 +190,18 @@ All of these files are merged when they exist: `gatekeeper.rules` (project), `.g
 
 ## What Claude can and can't do
 
-The `PreToolUse` hook checks every tool call Claude makes. Each part of a chained command (`;`, `&&`, `||`, `|`, `$(…)`, backticks) is checked on its own, globs are expanded, and file names are compared case-insensitively.
+The `PreToolUse` hook checks **every** tool call Claude makes: built-in tools, `WebFetch`, sub-agents and MCP tools. Commands are parsed the way the shell parses them: each part of a chain (`;`, `&&`, `||`, `|`, `$(…)`, backticks) is checked on its own, comments are ignored, quotes are removed, strings run by `bash -c`, `sh -c`, `eval` and `vault.py run` are checked too, globs are expanded, symlinks are followed and file names are compared case-insensitively. If the hook itself hits an error, it **fails closed**: the message is blocked or the tool call denied, with the reason.
 
 **Claude is denied:**
 
-- Reading secret files: `.env`, `.env.*`, `*.env` (not `.env.example` / `.env.template`), `.gatekeeper/` contents, `*.revealed.*`, files written by `vault.py render`, `gatekeeper.rules`, `credentials.json`, `service-account.json`, `.npmrc`, `.netrc`, SSH keys, `.pem`/`.key`/`.p12`. Also by globs (`cat .en?`, `cat .gatekeeper/*.md`) and inline code (`python3 -c "open('.env')"`).
-- Writing anything inside `.gatekeeper/`, so it can't change settings, the allow list or rules.
-- Running `env` / `printenv`.
-- Typing a real value into a Bash command, or into content it writes with Write/Edit: vault values, IP addresses, API tokens, credential URLs, database hosts, org-rule matches and AWS account IDs. (Private IPs are allowed in file content, so subnets in `docker-compose.yml` still work. Plain domains and `KEY=value` lines in code are allowed, so normal code isn't blocked.)
-- Changing the guard: `vault.py set`, `reveal`, `last`, `remove`, `rules`, `allow`, `unallow`, `protect`, `mode`, `showreal`, `autoreveal` and `disable` are yours only. `disable` works for Claude only in the turn right after you run `/gatekeeper:disable`.
+- Reading secret files: `.env`, `.env.*`, `*.env` (not `.env.example` / `.env.template`), `.gatekeeper/` contents, `*.revealed.*`, files written by `vault.py render`, `gatekeeper.rules`, `credentials.json`, `service-account.json`, `.npmrc`, `.netrc`, SSH keys, `.pem`/`.key`/`.p12`. Also through globs (`cat .en?`), symlinks (`notes.txt -> .env`), inline code (`python3 -c "open('.env')"`) and wrappers (`sudo`, `timeout`, `env`).
+- Reading or copying a whole folder that contains secret files: `grep -r`, `rg --hidden`, `find -exec`, `find | xargs`, `tar`, `zip`, `rsync -a`, `cp -r`, and `git add -A` / `git add .` when a secret file isn't git-ignored. Excluding the files works (`grep -r TODO . --exclude='.env*' --exclude-dir=.gatekeeper`), and `git grep` / `git ls-files` only see tracked files.
+- Passing a secret file's path to any other tool (an MCP tool that uploads a file, for example), or a stored real value in any tool argument (a `WebFetch` URL, for example).
+- Writing anything inside `.gatekeeper/`, the plugin's own code, `~/.claude/plugins/`, or Claude Code's settings files (`.claude/settings.json`, `.claude/settings.local.json`, `~/.claude/settings.json`), where `disableAllHooks` or `enabledPlugins` could switch the guard off.
+- Dumping the environment: `env`, `printenv`, `export -p`, `declare -x`, `set`.
+- Typing a real value into a Bash command, or into content it writes with Write/Edit: vault values, IP addresses, API tokens, credential URLs, database hosts, org-rule matches and AWS account IDs. In file content, documentation addresses (`192.0.2.x`, `198.51.100.x`, `203.0.113.x`, `2001:db8::`), private IPs (subnets in `docker-compose.yml`) and templates like `mongodb://<user>:<password>@…` are fine, so tests and docs can be written.
+- Using `render` on a secret file (it would copy every real value into a new file) or `mask` on `.env` (it would break your app).
+- Changing the guard: `vault.py set`, `reveal`, `last`, `remove`, `rules`, `allow`, `unallow`, `protect`, `mode`, `showreal`, `autoreveal`, `harden` and `disable` are yours only. Beyond the hook, these commands **refuse to run without an interactive terminal**, which Claude's tools don't have. So a quoted, renamed or copied call (`cp vault.py x.py && python3 x.py mode off`) fails too. The one exception: `disable` runs in the turn right after you type `/gatekeeper:disable`.
 
 **Claude may run:** `vault.py run`, `render`, `import`, `envset`, `mask`, `scan`, `list` (names only), `status`, `doctor`, `init` and `enable`. None of them print real values.
 
@@ -180,7 +211,22 @@ python3 .gatekeeper/vault.py envset MONGODB_URI 'mongodb://{{DB_HOST}}:27017/app
 python3 .gatekeeper/vault.py render .env.template .env                              # fill a whole file
 ```
 
-`run` masks the output again before Claude sees it, including base64, URL-encoded and JSON-escaped forms of each value. Files written by `render` are remembered and blocked from Claude.
+`run` exports **only the secrets the command names** (`{{NAME}}`, `$NAME`), so a command can't dump the rest of the vault. It masks the output again before Claude sees it: the raw value, its base64, URL-encoded, JSON-escaped and reversed forms, and any base64 or hex word that decodes to text containing a value. Files written by `render` are remembered in `.gatekeeper/rendered.txt` and blocked from Claude.
+
+Checking a tool call takes about 70 ms.
+
+## Harden: Claude Code's own protection as a backstop
+
+Parsing commands can't catch everything. A script Claude writes and then runs can open any file, and so can an unusual command. Claude Code has its own protections that work below the command line: **permission deny rules** (for its Read, Edit, Grep and Glob tools) and the **Bash sandbox**, which the operating system enforces for every command. `harden` writes both for the files Gatekeeper protects. Run it in your terminal:
+
+```bash
+python3 .gatekeeper/vault.py harden             # deny rules in .claude/settings.json (commit it for your team)
+python3 .gatekeeper/vault.py harden --sandbox   # also turn on the sandbox with .env and .gatekeeper/ unreadable
+python3 .gatekeeper/vault.py harden --local     # write .claude/settings.local.json instead (just you)
+python3 .gatekeeper/vault.py harden --dry-run   # show the result without writing
+```
+
+It adds rules such as `Read(/.env)`, `Read(/**/*.env)`, `Read(/.gatekeeper/**)` and `Edit(/.gatekeeper/**)`, and with `--sandbox` it sets `sandbox.enabled` and `sandbox.filesystem.denyRead`. Existing settings are kept, and running it twice adds nothing. The sandbox also limits network access for commands; check `/sandbox` in Claude Code after turning it on, and restart Claude Code to apply. `vault.py doctor` shows whether a project is hardened.
 
 ## See real values yourself
 
@@ -200,9 +246,9 @@ If a value isn't secret, start a message with `#guard-allow VALUE` (or run `vaul
 | `*.staging.yourapp.in` | the same, as a wildcard |
 | `https://api.public-service.com/v1` | that URL's host |
 | `203.0.113.10` | one IP |
-| `10.0.0.0/8` | an IP range |
+| `10.0.0.0/8`, `2401:4900::/32` | an IPv4 or IPv6 range |
 
-**Too-broad entries are refused:** a bare TLD (`com`), a cloud or public suffix (`amazonaws.com`, `azure.com`, `mongodb.net`, `co.in`…) or a range wider than `/8` would switch off detection for everything under it, database endpoints included. If you really mean it, end the entry with `!` (`#guard-allow amazonaws.com!`). Broad entries added by hand to the file without `!` are ignored.
+**Too-broad entries are refused:** a bare TLD (`com`), a country suffix (`co.in`, `com.ng`), a cloud provider or a whole region or service of one (`amazonaws.com`, `eu-west-1.rds.amazonaws.com`, `compute-1.amazonaws.com`, `azure.com`, `mongodb.net`…), or an IP range wider than `/8` (IPv6: `/32`) would switch off detection for everything under it, database endpoints included. Allow the exact host instead. If you really mean it, end the entry with `!` (`#guard-allow amazonaws.com!`). Broad entries added by hand to the file without `!` are ignored.
 
 `#guard-unallow VALUE` guards it again. The list is `.gatekeeper/guard-allow.txt`. To switch a whole category off: `#guard-protect domains off` (categories: `ips`, `private_ips`, `rds`, `endpoints`, `domains`, `secrets`, `aws_ids`, `public_domains`). To always guard your own domains even when `domains` is off, list them in `.gatekeeper/guard-watch.txt`.
 
@@ -232,6 +278,7 @@ Run in your own terminal, inside the project (`.gatekeeper/vault.py`):
 | `mask FILE` | replace real values in a file with placeholders |
 | `scan FILE\|DIR` | report possible secrets in a file or a whole folder (kinds only) |
 | `rules [init\|add\|check\|test]` | your organisation's rules file |
+| `harden [--sandbox] [--local] [--dry-run]` | add Claude Code's deny rules and sandbox for the protected files |
 | `allow` / `unallow VALUE…` | the allow list |
 | `protect [CATEGORY on\|off]` | switch categories |
 | `mode ask\|auto\|manual\|off` | what happens when a message is blocked |
@@ -245,8 +292,10 @@ Run in your own terminal, inside the project (`.gatekeeper/vault.py`):
 
 Gatekeeper is a strong safety net, not a sandbox. Know these limits:
 
+- **Code Claude writes and then runs.** A hook sees the command (`python3 tool.py`), not what the script does inside. Gatekeeper denies writing code that mentions `.gatekeeper/`, but a script can still open `.env`. Run `vault.py harden --sandbox` so the operating system blocks it.
 - **Secrets already inside ordinary files.** Claude can read your source files, and a hook can't change what `Read` returns. If a real host or password is hard-coded in `src/db.ts` or `docker-compose.yml`, Claude can see it. Find them with `python3 .gatekeeper/vault.py scan .` (kinds only, values hidden), then move them into the vault and use placeholders, or run `vault.py mask FILE`.
-- **Values printed in forms masking doesn't know.** `run` masks raw, base64, URL-encoded and JSON-escaped forms. A command that transforms a value some other way (hex, reversed, split) can still print it.
+- **Values printed in forms masking doesn't know.** `run` masks raw, base64, hex, URL-encoded, JSON-escaped and reversed forms, but a command that transforms a value some other way (split into pieces, hashed, encrypted) can still print it. Only the secrets a command names are available to it.
+- **Ordinary words in the vault** (`admin`, your project name) are masked in `run` output but not blocked in messages and code. Keep real secrets distinctive.
 - **The block message shows you the value.** It suggests `#guard-allow <value>`. Only you see it; Claude never receives a blocked message.
 - **Claude Code's own transcript files** on your computer may contain blocked messages.
 - **Claude apps (claude.ai, desktop chat, mobile)** don't run hooks. Don't paste credentials there.
@@ -262,11 +311,11 @@ Keep production credentials rotated and least-privilege.
 |---|---|
 | `SessionStart` | Tells Claude the guard status and placeholder **names**. Creates nothing; keeps the project copy of `vault.py` up to date. |
 | `UserPromptSubmit` | Checks each message; blocks credentials and stores them in the local vault. |
-| `PreToolUse` | Checks Claude's tool calls as described in [What Claude can and can't do](#what-claude-can-and-cant-do). |
+| `PreToolUse` | Checks every tool call (matcher `.*`) as described in [What Claude can and can't do](#what-claude-can-and-cant-do). |
 | `MessageDisplay` | Shows you real values in Claude's replies, on screen only. |
 | `Stop` | Saves Claude's last reply with real values to `.gatekeeper/last-reply.revealed.md` for `#guard-reveal`. |
 
-**Stored in the project, never uploaded:** `.gatekeeper/vault.json` (your real values, plain JSON, git-ignored, mode 600), `config.json`, `guard-allow.txt`, `guard-watch.txt`, `guard.log` (events and names, never values), `last-reply.revealed.md`, and a few `.gitignore` lines. If `vault.json` is ever corrupted, Gatekeeper refuses to overwrite it and keeps a `vault.json.corrupt-<time>` copy; keys you added by hand are kept on save.
+**Stored in the project, never uploaded:** `.gatekeeper/vault.json` (your real values, plain JSON, git-ignored, mode 600), `config.json`, `guard-allow.txt`, `guard-watch.txt`, `rendered.txt` (files `render` wrote), `guard.log` (events and names, never values), `last-reply.revealed.md`, and a few `.gitignore` lines. If `vault.json` is ever corrupted, Gatekeeper refuses to overwrite it, keeps a `vault.json.corrupt-<time>` copy and blocks messages until you fix it; keys you added by hand are kept on save. A corrupted `config.json` is copied aside and read as the safe default (guard on). Settings are written atomically, so an interrupted write can't damage them.
 
 **Local programs used when needed:** the clipboard (`pbcopy`, `clip`, `wl-copy`, `xclip`, `xsel`), the pop-up (`osascript`, `zenity`), auto-send on macOS (`lsappinfo`, `osascript` with System Events), and your shell for `vault.py run`.
 
@@ -307,17 +356,22 @@ scripts/vault.py                  vault, detection, hooks, CLI (Python standard 
 skills/gatekeeper/                /gatekeeper setup
 skills/disable/, skills/enable/   /gatekeeper:disable, /gatekeeper:enable
 skills/secrets-guard/             rules Claude follows (not a slash command)
+docs/gatekeeper-overview.svg     the overview image at the top of this page
 tests/test_gatekeeper.py          core tests
-tests/test_audit.py               extended security audit (bypasses, false positives, dummy URLs)
+tests/test_audit.py               security audit v1 (37 findings, all fixed in 2.2.0)
+tests/test_audit_v2.py            security audit v2 (38 findings, all fixed in 2.3.0)
+tests/test_v23.py                 2.3.0 behaviour: terminal-only commands, fail-closed hooks, harden
 ```
 
 ```bash
-python3 -m unittest discover -s tests -v
+python3 -m unittest discover -s tests -v        # 269 tests
 GK_VAULT=~/.claude/plugins/cache/loverobusta-gatekeeper/gatekeeper/<version>/scripts/vault.py \
-  python3 -m unittest tests/test_audit.py       # test an installed copy instead
+  python3 -m unittest tests/test_audit.py tests/test_audit_v2.py   # test an installed copy instead
 ```
 
-Tests use temp projects, a temp HOME, a fake clipboard and dummy values. Your real vault is never touched.
+Tests use temp projects, a temp HOME, a fake clipboard and dummy values; your real vault is never touched. They set `GATEKEEPER_TESTING=1` to stand in for your terminal when calling user-only commands. Claude can't use it: any command or file Claude writes that mentions it is denied. The audit suites build their dummy secrets from pieces at runtime (`ip(78, 23, 42, 3)`), because the guard denies writing files that contain realistic IPs or hosts. Keep that pattern when you add tests.
+
+**Still to check in a live session:** whether Claude Code passes `/gatekeeper:disable` to the prompt hook as typed (if not, `vault.py disable` is refused and the skill asks you to send `#guard-disable`, so it fails safe), and whether the Grep tool searches hidden files when no glob is given (the `harden` deny rules cover it either way).
 
 ## License
 

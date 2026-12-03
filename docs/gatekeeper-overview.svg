@@ -1,0 +1,166 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1180" viewBox="0 0 1200 1180" role="img" aria-labelledby="t d">
+  <title id="t">Gatekeeper: Claude sees placeholders, never your secrets</title>
+  <desc id="d">Comparison of Claude Code without and with Gatekeeper, the four protection layers, coverage, and measured results.</desc>
+  <style>
+    .f { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif; }
+    .m { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", monospace; }
+    .h1 { font-size: 34px; font-weight: 700; fill: #0f172a; }
+    .sub { font-size: 17px; fill: #475569; }
+    .h2 { font-size: 20px; font-weight: 700; }
+    .h3 { font-size: 15px; font-weight: 700; fill: #0f172a; }
+    .t { font-size: 15px; fill: #334155; }
+    .s { font-size: 13px; fill: #64748b; }
+    .code { font-size: 13.5px; }
+    .big { font-size: 38px; font-weight: 800; }
+    .lbl { font-size: 13.5px; fill: #475569; }
+    .chip { font-size: 13px; fill: #0f172a; }
+  </style>
+
+  <rect width="1200" height="1180" rx="20" fill="#f8fafc"/>
+  <rect x="0.5" y="0.5" width="1199" height="1179" rx="20" fill="none" stroke="#e2e8f0"/>
+
+  <!-- Header -->
+  <g class="f">
+    <text x="60" y="78" class="h1">Gatekeeper for Claude Code</text>
+    <text x="60" y="110" class="sub">Your servers, databases and keys stay on your machine. Claude only ever sees placeholders like</text>
+    <text x="60" y="134" class="sub"><tspan class="m" fill="#0f766e" font-weight="700">{{SERVER_IP}}</tspan>, and the real value is filled in on your computer only when a command runs.</text>
+  </g>
+
+  <!-- Without / With -->
+  <g class="f">
+    <rect x="60" y="166" width="525" height="318" rx="14" fill="#fff" stroke="#fecaca" stroke-width="1.5"/>
+    <rect x="60" y="166" width="525" height="48" rx="14" fill="#fef2f2"/>
+    <rect x="60" y="200" width="525" height="14" fill="#fef2f2"/>
+    <text x="84" y="197" class="h2" fill="#b91c1c">Without Gatekeeper</text>
+
+    <text x="84" y="242" class="s">You paste while debugging:</text>
+    <rect x="84" y="252" width="477" height="34" rx="7" fill="#f1f5f9"/>
+    <text x="96" y="274" class="m code" fill="#0f172a">db is <tspan fill="#b91c1c" font-weight="700">prod-db.c9xk2.ap-south-1.rds.amazonaws.com</tspan></text>
+
+    <g class="t">
+      <circle cx="92" cy="314" r="4" fill="#ef4444"/><text x="106" y="319">The real host goes straight to the model</text>
+      <circle cx="92" cy="344" r="4" fill="#ef4444"/><text x="106" y="349">Claude can <tspan class="m code">cat .env</tspan> or <tspan class="m code">grep -r</tspan> the project</text>
+      <circle cx="92" cy="374" r="4" fill="#ef4444"/><text x="106" y="379">Secrets end up in code, commits and docs it writes</text>
+      <circle cx="92" cy="404" r="4" fill="#ef4444"/><text x="106" y="409">An agent can switch protections off in settings</text>
+      <circle cx="92" cy="434" r="4" fill="#ef4444"/><text x="106" y="439">Command output prints passwords back into the chat</text>
+    </g>
+    <text x="84" y="468" class="s">Nothing stops a credential once it is typed or read.</text>
+
+    <rect x="615" y="166" width="525" height="318" rx="14" fill="#fff" stroke="#99f6e4" stroke-width="1.5"/>
+    <rect x="615" y="166" width="525" height="48" rx="14" fill="#f0fdfa"/>
+    <rect x="615" y="200" width="525" height="14" fill="#f0fdfa"/>
+    <text x="639" y="197" class="h2" fill="#0f766e">With Gatekeeper</text>
+
+    <text x="639" y="242" class="s">Claude receives:</text>
+    <rect x="639" y="252" width="477" height="34" rx="7" fill="#f1f5f9"/>
+    <text x="651" y="274" class="m code" fill="#0f172a">db is <tspan fill="#0f766e" font-weight="700">{{RDS_ENDPOINT}}</tspan></text>
+
+    <g class="t">
+      <circle cx="647" cy="314" r="4" fill="#14b8a6"/><text x="661" y="319">Message stopped, value saved in a local vault</text>
+      <circle cx="647" cy="344" r="4" fill="#14b8a6"/><text x="661" y="349">Secret files and recursive reads are denied</text>
+      <circle cx="647" cy="374" r="4" fill="#14b8a6"/><text x="661" y="379">Real values typed into commands or files are denied</text>
+      <circle cx="647" cy="404" r="4" fill="#14b8a6"/><text x="661" y="409">Only you can change the guard (needs your terminal)</text>
+      <circle cx="647" cy="434" r="4" fill="#14b8a6"/><text x="661" y="439"><tspan class="m code">vault.py run</tspan> fills values in locally, masks output</text>
+    </g>
+    <text x="639" y="468" class="s">You still see real values on your screen. Claude never does.</text>
+  </g>
+
+  <!-- Layers -->
+  <g class="f">
+    <text x="60" y="530" class="h2" fill="#0f172a">Four layers, each catching what the one before can't</text>
+
+    <rect x="60" y="548" width="255" height="150" rx="12" fill="#fff" stroke="#e2e8f0"/>
+    <rect x="60" y="548" width="6" height="150" rx="3" fill="#0ea5e9"/>
+    <text x="84" y="578" class="h3">1  Message guard</text>
+    <text x="84" y="604" class="t">Checks every message you</text>
+    <text x="84" y="624" class="t">send. Credentials become</text>
+    <text x="84" y="644" class="t">placeholders before Claude</text>
+    <text x="84" y="664" class="t">sees anything.</text>
+    <text x="84" y="686" class="s">UserPromptSubmit hook</text>
+
+    <rect x="335" y="548" width="255" height="150" rx="12" fill="#fff" stroke="#e2e8f0"/>
+    <rect x="335" y="548" width="6" height="150" rx="3" fill="#8b5cf6"/>
+    <text x="359" y="578" class="h3">2  Tool guard</text>
+    <text x="359" y="604" class="t">Checks every tool call,</text>
+    <text x="359" y="624" class="t">MCP tools included: secret</text>
+    <text x="359" y="644" class="t">files, globs, chained and</text>
+    <text x="359" y="664" class="t">nested commands.</text>
+    <text x="359" y="686" class="s">PreToolUse hook, fails closed</text>
+
+    <rect x="610" y="548" width="255" height="150" rx="12" fill="#fff" stroke="#e2e8f0"/>
+    <rect x="610" y="548" width="6" height="150" rx="3" fill="#14b8a6"/>
+    <text x="634" y="578" class="h3">3  Local runner</text>
+    <text x="634" y="604" class="t">Real values only exist on</text>
+    <text x="634" y="624" class="t">your machine, only for the</text>
+    <text x="634" y="644" class="t">secrets a command names.</text>
+    <text x="634" y="664" class="t">Output is masked again.</text>
+    <text x="634" y="686" class="s">vault.py run / render / envset</text>
+
+    <rect x="885" y="548" width="255" height="150" rx="12" fill="#fff" stroke="#e2e8f0"/>
+    <rect x="885" y="548" width="6" height="150" rx="3" fill="#f59e0b"/>
+    <text x="909" y="578" class="h3">4  OS sandbox</text>
+    <text x="909" y="604" class="t">One command writes Claude</text>
+    <text x="909" y="624" class="t">Code's deny rules and turns</text>
+    <text x="909" y="644" class="t">on the sandbox, so even a</text>
+    <text x="909" y="664" class="t">script can't open .env.</text>
+    <text x="909" y="686" class="s">vault.py harden --sandbox</text>
+  </g>
+
+  <!-- Coverage -->
+  <g class="f">
+    <text x="60" y="748" class="h2" fill="#0f172a">What it catches</text>
+    <g class="chip">
+      <rect x="60" y="764" width="122" height="32" rx="16" fill="#e0f2fe"/><text x="121" y="785" text-anchor="middle">IPv4 / IPv6</text>
+      <rect x="192" y="764" width="150" height="32" rx="16" fill="#e0f2fe"/><text x="267" y="785" text-anchor="middle">RDS / Aurora / DB</text>
+      <rect x="352" y="764" width="150" height="32" rx="16" fill="#e0f2fe"/><text x="427" y="785" text-anchor="middle">Redis / ElastiCache</text>
+      <rect x="512" y="764" width="88" height="32" rx="16" fill="#e0f2fe"/><text x="556" y="785" text-anchor="middle">ALB / ELB</text>
+      <rect x="610" y="764" width="104" height="32" rx="16" fill="#e0f2fe"/><text x="662" y="785" text-anchor="middle">S3 buckets</text>
+      <rect x="724" y="764" width="150" height="32" rx="16" fill="#e0f2fe"/><text x="799" y="785" text-anchor="middle">AWS account IDs</text>
+      <rect x="884" y="764" width="150" height="32" rx="16" fill="#e0f2fe"/><text x="959" y="785" text-anchor="middle">Internal domains</text>
+      <rect x="1044" y="764" width="96" height="32" rx="16" fill="#e0f2fe"/><text x="1092" y="785" text-anchor="middle">Emails</text>
+
+      <rect x="60" y="806" width="104" height="32" rx="16" fill="#ede9fe"/><text x="112" y="827" text-anchor="middle">API keys</text>
+      <rect x="174" y="806" width="112" height="32" rx="16" fill="#ede9fe"/><text x="230" y="827" text-anchor="middle">Passwords</text>
+      <rect x="296" y="806" width="132" height="32" rx="16" fill="#ede9fe"/><text x="362" y="827" text-anchor="middle">Bearer / JWT</text>
+      <rect x="438" y="806" width="170" height="32" rx="16" fill="#ede9fe"/><text x="523" y="827" text-anchor="middle">Connection strings</text>
+      <rect x="618" y="806" width="120" height="32" rx="16" fill="#ede9fe"/><text x="678" y="827" text-anchor="middle">Private keys</text>
+      <rect x="748" y="806" width="128" height="32" rx="16" fill="#ede9fe"/><text x="812" y="827" text-anchor="middle">.env values</text>
+      <rect x="886" y="806" width="254" height="32" rx="16" fill="#fef3c7"/><text x="1013" y="827" text-anchor="middle">+ your org's rules file</text>
+    </g>
+    <text x="60" y="866" class="s">Not blocked: localhost, public sites (github.com, docs.aws.amazon.com), example and test addresses, version numbers, code like process.env.DB_HOST.</text>
+  </g>
+
+  <!-- Stats -->
+  <g class="f">
+    <text x="60" y="914" class="h2" fill="#0f172a">Measured in this release</text>
+
+    <rect x="60" y="930" width="255" height="140" rx="12" fill="#fff" stroke="#e2e8f0"/>
+    <text x="84" y="984" class="big" fill="#0f766e">75</text>
+    <text x="84" y="1012" class="lbl">security findings fixed</text>
+    <text x="84" y="1032" class="lbl">from two security audits</text>
+    <text x="84" y="1052" class="s">37 in v1, 38 in v2</text>
+
+    <rect x="335" y="930" width="255" height="140" rx="12" fill="#fff" stroke="#e2e8f0"/>
+    <text x="359" y="984" class="big" fill="#0f766e">269</text>
+    <text x="359" y="1012" class="lbl">automated tests, all passing</text>
+    <text x="359" y="1032" class="lbl">bypasses, false alarms,</text>
+    <text x="359" y="1052" class="s">dummy URLs, robustness</text>
+
+    <rect x="610" y="930" width="255" height="140" rx="12" fill="#fff" stroke="#e2e8f0"/>
+    <text x="634" y="984" class="big" fill="#0f766e">~70 ms</text>
+    <text x="634" y="1012" class="lbl">per checked tool call</text>
+    <text x="634" y="1032" class="lbl">Python standard library only</text>
+    <text x="634" y="1052" class="s">no packages to install</text>
+
+    <rect x="885" y="930" width="255" height="140" rx="12" fill="#fff" stroke="#e2e8f0"/>
+    <text x="909" y="984" class="big" fill="#0f766e">0</text>
+    <text x="909" y="1012" class="lbl">network requests</text>
+    <text x="909" y="1032" class="lbl">no telemetry, no uploads;</text>
+    <text x="909" y="1052" class="s">the vault never leaves your disk</text>
+  </g>
+
+  <g class="f">
+    <text x="60" y="1120" class="s">A strong safety net, not a guarantee: secrets already hard-coded in ordinary files are visible to Claude. Find them with</text>
+    <text x="60" y="1142" class="s"><tspan class="m">vault.py scan .</tspan>, and add the OS sandbox with <tspan class="m">vault.py harden --sandbox</tspan>. Measured on Gatekeeper 2.3.0.</text>
+  </g>
+</svg>

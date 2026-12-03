@@ -444,7 +444,7 @@ class ProjectTestCase(unittest.TestCase):
         for k in ("CLAUDE_PROJECT_DIR", "GATEKEEPER_TEST_CHOICE", "GATEKEEPER_RULES"):
             self.env.pop(k, None)
         self.env.update({
-            "GATEKEEPER_NO_DIALOG": "1", "GATEKEEPER_NO_AUTOSEND": "1", "GK_CLIP_FILE": self.clip,
+            "GATEKEEPER_TESTING": "1", "GATEKEEPER_NO_DIALOG": "1", "GATEKEEPER_NO_AUTOSEND": "1", "GK_CLIP_FILE": self.clip,
             "HOME": self.home, "PATH": FAKE_BIN + os.pathsep + "/usr/bin:/bin:/usr/sbin:/sbin",
         })
 

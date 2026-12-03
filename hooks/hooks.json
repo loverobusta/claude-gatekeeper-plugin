@@ -1,5 +1,5 @@
 {
-  "description": "Gatekeeper: stops credentials in your messages before Claude sees them, keeps the agent out of secret files, and shows you Claude's replies with real values on screen (Claude only sees placeholders).",
+  "description": "Gatekeeper: stops credentials in your messages before Claude sees them, checks every tool call so Claude can't read secret files or switch the guard off, and shows you Claude's replies with real values on screen (Claude only sees placeholders).",
   "hooks": {
     "SessionStart": [
       {
@@ -25,12 +25,12 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "Read|Edit|Write|MultiEdit|NotebookEdit|Grep|Glob|Bash",
+        "matcher": ".*",
         "hooks": [
           {
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/vault.py\" hook-tool",
-            "timeout": 10
+            "timeout": 30
           }
         ]
       }

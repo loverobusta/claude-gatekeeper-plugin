@@ -1,0 +1,130 @@
+"""Tests for behaviour added in 2.3.0 (beyond the v2 audit's own checks)."""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+VAULT = os.path.join(REPO, "scripts", "vault.py")
+
+
+def ip(*o):
+    return ".".join(map(str, o))
+
+
+class V23(unittest.TestCase):
+    def setUp(self):
+        self.proj = tempfile.mkdtemp(prefix="gk23-")
+        self.home = tempfile.mkdtemp(prefix="gk23-home-")
+        base = dict(os.environ, HOME=self.home, GATEKEEPER_NO_DIALOG="1", GATEKEEPER_NO_AUTOSEND="1")
+        for k in ("CLAUDE_PROJECT_DIR", "GATEKEEPER_TEST_CHOICE", "GATEKEEPER_TESTING"):
+            base.pop(k, None)
+        self.user_env = dict(base, GATEKEEPER_TESTING="1")   # stands in for the user's own terminal
+        self.agent_env = base                                 # no terminal: how Claude's Bash tool runs
+        self.cli(["init"])
+
+    def cli(self, args, stdin=None, env=None):
+        p = subprocess.run([sys.executable, VAULT] + args, input=stdin, capture_output=True, text=True,
+                           cwd=self.proj, env=env or self.user_env, timeout=60)
+        return p.returncode, p.stdout, p.stderr
+
+    def hook(self, name, payload):
+        payload = dict(payload, cwd=self.proj)
+        rc, out, err = self.cli([name], json.dumps(payload))
+        self.assertEqual(rc, 0, err)
+        return json.loads(out) if out.strip() else None
+
+    def tool(self, name, ti):
+        r = self.hook("hook-tool", {"tool_name": name, "tool_input": ti})
+        return r and r["hookSpecificOutput"]["permissionDecision"]
+
+    def test_user_only_commands_refuse_without_a_terminal(self):
+        for args in (["mode", "off"], ["allow", "acme.in"], ["protect", "ips", "off"], ["last"], ["rules"],
+                     ["remove", "X"], ["showreal", "off"], ["harden"]):
+            rc, _, err = self.cli(args, env=self.agent_env)
+            self.assertEqual(rc, 4, args)
+            self.assertIn("own terminal", err)
+        rc, out, _ = self.cli(["mode"], env=self.user_env)
+        self.assertIn("ask", out)
+
+    def test_copied_script_cannot_change_settings(self):
+        copy = os.path.join(tempfile.mkdtemp(), "gk-copy.py")
+        shutil.copy(VAULT, copy)
+        p = subprocess.run([sys.executable, copy, "mode", "off"], cwd=self.proj, env=self.agent_env,
+                           capture_output=True, text=True)
+        self.assertEqual(p.returncode, 4)
+        cfg = json.load(open(os.path.join(self.proj, ".gatekeeper", "config.json")))
+        self.assertNotEqual(cfg.get("mode"), "off")
+
+    def test_disable_runs_only_after_users_slash_command(self):
+        self.assertEqual(self.cli(["disable"], env=self.agent_env)[0], 4)
+        self.hook("hook-prompt", {"prompt": "/gatekeeper:disable"})
+        self.assertEqual(self.cli(["disable"], env=self.agent_env)[0], 0)
+
+    def test_hooks_fail_closed_on_unexpected_errors(self):
+        with open(os.path.join(self.proj, ".gatekeeper", "guard-allow.txt"), "wb") as f:
+            f.write(b"\xff\xfe\x00bad")  # undecodable: loading it raises inside the hook
+        r = self.hook("hook-prompt", {"prompt": "server " + ip(78, 23, 42, 3)})
+        self.assertEqual(r["decision"], "block")
+        self.assertEqual(self.tool("Bash", {"command": "ls"}), "deny")
+
+    def test_weak_values_still_masked_in_run_output(self):
+        self.cli(["set", "DB_USER"], stdin="admin")
+        rc, out, _ = self.cli(["run", "--", "echo user={{DB_USER}}"])
+        self.assertIn("user={{DB_USER}}", out)
+        self.assertIsNone(self.hook("hook-prompt", {"prompt": "fix the admin page"}))
+
+    def test_run_masks_reversed_and_encoded_composites(self):
+        self.cli(["set", "PW"], stdin="hunter" + "22x")
+        out = self.cli(["run", "--", "printf %s {{PW}} | rev; printf 'u:%s' {{PW}} | xxd -p"])[1]
+        self.assertNotIn("x22retnuh", out)
+        self.assertNotIn("hunter22x".encode().hex(), out)
+
+    def test_other_tools_are_checked(self):
+        self.cli(["set", "PW"], stdin="hunter" + "22x")
+        with open(os.path.join(self.proj, ".env"), "w") as f:
+            f.write("A=1\n")
+        self.assertEqual(self.tool("WebFetch", {"url": "https://x.test/?q=hunter22x", "prompt": "p"}), "deny")
+        self.assertEqual(self.tool("mcp__fs__read_file", {"path": ".env"}), "deny")
+        self.assertIsNone(self.tool("WebFetch", {"url": "https://docs.python.org/3/", "prompt": "read"}))
+        self.assertIsNone(self.tool("TodoWrite", {"todos": [{"content": "update .env docs", "status": "pending"}]}))
+
+    def test_harden_writes_claude_code_rules(self):
+        with open(os.path.join(self.proj, ".env"), "w") as f:
+            f.write("A=1\n")
+        rc, out, err = self.cli(["harden", "--sandbox"])
+        self.assertEqual(rc, 0, err)
+        cfg = json.load(open(os.path.join(self.proj, ".claude", "settings.json")))
+        self.assertIn("Read(/.env)", cfg["permissions"]["deny"])
+        self.assertIn("Edit(/.gatekeeper/**)", cfg["permissions"]["deny"])
+        self.assertTrue(cfg["sandbox"]["enabled"])
+        self.assertIn("./.env", cfg["sandbox"]["filesystem"]["denyRead"])
+        self.assertEqual(self.cli(["harden"])[0], 0)  # idempotent
+        cfg2 = json.load(open(os.path.join(self.proj, ".claude", "settings.json")))
+        self.assertEqual(len(cfg2["permissions"]["deny"]), len(cfg["permissions"]["deny"]))
+
+    def test_s3_buckets_caught(self):
+        r = self.hook("hook-prompt", {"prompt": "backups go to s3://company-prod-backups/db"})
+        self.assertEqual(r["decision"], "block")
+        self.assertIsNone(self.hook("hook-prompt", {"prompt": "aws s3 ls s3://my-bucket/"}))
+
+    def test_testing_switch_is_off_limits_to_claude(self):
+        self.assertEqual(self.tool("Bash", {"command": "GATEKEEPER_TESTING=1 python3 x.py mode off"}), "deny")
+        self.assertEqual(self.tool("Write", {"file_path": "t.sh", "content": "export GATEKEEPER_TESTING=1"}), "deny")
+        self.assertEqual(self.tool("Write", {"file_path": "t.py", "content": "open('.gatekeeper/config.json','w')"}), "deny")
+
+    def test_git_add_all_checks_ignore_rules(self):
+        subprocess.run(["git", "init", "-q"], cwd=self.proj)
+        with open(os.path.join(self.proj, "prod.env"), "w") as f:
+            f.write("A=1\n")
+        self.assertEqual(self.tool("Bash", {"command": "git add -A"}), "deny")
+        with open(os.path.join(self.proj, ".gitignore"), "a") as f:
+            f.write("*.env\n.gatekeeper/vault.json\n")
+        self.assertIsNone(self.tool("Bash", {"command": "git add -A"}))
+
+
+if __name__ == "__main__":
+    unittest.main()
