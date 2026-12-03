@@ -4,10 +4,16 @@ import os
 import subprocess
 import sys
 import tempfile
+import re
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VAULT = os.path.join(ROOT, "scripts", "vault.py")
+
+
+def message_body(reason):
+    """The block message minus the #guard-allow hint, which repeats the value for the user only."""
+    return re.sub(r"Not secret\?.*?\(a domain also[^\n]*\n", "", reason, flags=re.S)
 
 
 class GatekeeperTest(unittest.TestCase):
@@ -307,7 +313,7 @@ class GatekeeperTest(unittest.TestCase):
             self.assertIsNone(self.hook("hook-prompt", {"prompt": text}), text)
         r = self.hook("hook-prompt", {"prompt": "vm ip: 2401:4900:1c2a::5"})
         self.assertEqual(r["decision"], "block")
-        self.assertNotIn("2401:4900", r["reason"].split("Copy this message")[-1])
+        self.assertNotIn("2401:4900", message_body(r["reason"]))
 
     def test_org_rules_file(self):
         rules = os.path.join(self.proj, "gatekeeper.rules")
@@ -322,7 +328,7 @@ class GatekeeperTest(unittest.TestCase):
                 "Project-Falcon; ticket FAL-123456")
         r = self.hook("hook-prompt", {"prompt": text})
         self.assertEqual(r["decision"], "block")
-        shown = r["reason"].split("Copy this message")[-1]
+        shown = message_body(r["reason"])
         for leaked in ("acmecorp.in", "acme-c.x1", "acme-alb", "203.0.113.77", "123456789012", "999988887777",
                        "acme-prod-bucket", "Project-Falcon", "123456"):
             self.assertNotIn(leaked, shown, leaked)
@@ -350,6 +356,15 @@ class GatekeeperTest(unittest.TestCase):
                      "123456789012.dkr.ecr.ap-south-1.amazonaws.com/app"):
             self.assertEqual(self.hook("hook-prompt", {"prompt": text})["decision"], "block", text)
         self.assertIsNone(self.hook("hook-prompt", {"prompt": "order number 555566667777 shipped"}))
+
+
+    def test_release_constant_matches_manifest(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("gk", VAULT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        with open(os.path.join(os.path.dirname(VAULT), "..", ".claude-plugin", "plugin.json")) as f:
+            self.assertEqual(mod.RELEASE, json.load(f)["version"])
 
 
 if __name__ == "__main__":

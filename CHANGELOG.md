@@ -1,5 +1,37 @@
 # Changelog
 
+## 2.2.0 (2026-12-03)
+
+Security release from a 168-test audit. All 37 findings are fixed, and the audit suite now ships as `tests/test_audit.py`.
+
+**Claude can no longer weaken or bypass the guard**
+- `vault.py mode`, `allow`, `unallow`, `protect`, `showreal`, `autoreveal` and `disable` are user-only, like `set`, `reveal`, `last`, `remove` and `rules`. `disable` is allowed only in the turn right after the user's own `/gatekeeper:disable`.
+- Nothing inside `.gatekeeper/` can be written by Claude (config, allow list, watch list, rules).
+- Chained commands are checked part by part. A `vault.py list`/`run`/`doctor` in the chain no longer skips the other checks (`cat .env; vault.py list` is denied).
+- Globs are expanded before checking (`cat .en?`, `cat .gatekeeper/*.md`), and string literals in inline code are checked (`python3 -c "open('.env')"`).
+- Files written by `render` are remembered and blocked from Claude.
+- Real values typed by Claude into Bash commands or Write/Edit content are denied: vault values, IPs, tokens, credential URLs, database hosts, org-rule matches and AWS account IDs.
+- `#guard-off` and other tags only count when followed by a space or the end of the message (`#guard-offline …` is checked normally).
+- Too-broad allow entries (`com`, `amazonaws.com`, `azure.com`, ranges wider than /8) are refused, and ignored if added to the file by hand. End an entry with `!` to force it.
+
+**Protected files**
+- Case-insensitive (`.ENV` on macOS), `*.env` (`prod.env`), `app.env.local`, credential files (`credentials.json`, `service-account.json`, `.npmrc`, `.netrc`, `.pgpass`, keystores), and relative paths into `.gatekeeper/`.
+
+**Detection**
+- New: `X-Api-Key: …` (hyphenated keys), `Authorization: Bearer …`, "my password is …", company email domains (`jane@acmecorp.in`, also for org `domain:` rules), uncommon country domains on 3+ label hosts (`api.mycompany.ng`), defanged IPs (`78[.]23[.]42[.]3`), 3-character vault values as whole words.
+- Fewer false alarms: `KEY={{PLACEHOLDER}} more words`, `${VAR}`, `process.env.DB_HOST` and `config.db.host` are not secrets; `versions: 1.2.3.4` and `999.999.999.999` are not IPs; `echo guard-rules.txt` and `grep vault.json docs/` are no longer denied (paths are judged by what a command opens, not by text).
+
+**Vault safety**
+- A corrupt `vault.json` is never overwritten: saving stops and a `vault.json.corrupt-<time>` copy is kept. Keys not in UPPER_SNAKE_CASE are kept on save.
+- `import` vaults short numeric passwords (`DB_PASSWORD=12345`); plain settings are decided by the variable name.
+- `run` also masks base64, URL-encoded and JSON-escaped forms of each value, and 3-character values.
+
+**Other**
+- `vault.py scan DIR` scans a whole folder (kinds only) to find secrets hard-coded in ordinary files, which hooks can't hide from Claude.
+- `vault.py version` now reports the real release.
+- `GATEKEEPER_TEST_CHOICE` only works together with `GATEKEEPER_TESTING=1`, so a stray environment variable can't skip the pop-up.
+- README rewritten: what Claude can and can't do, limits, command reference, tests.
+
 ## 2.1.0 (2026-12-03)
 
 - **Organisation rules file.** One plain-text file (`gatekeeper.rules`, `.gatekeeper/guard-rules.txt`, `~/.gatekeeper/rules.txt` or `$GATEKEEPER_RULES`) lists what your organisation treats as secret: `rds`, `redis`, `alb`, `host`, `endpoint`, `ip` (address or CIDR), `aws_account`, `domain` (with subdomains), `name`, `text` and `regex` rules. New commands: `vault.py rules init [--user]`, `rules add KIND PATTERN`, `rules check`, `rules test "TEXT"`, `rules`. Claude can't read, edit or list the rules files.

@@ -28,7 +28,8 @@ Agent-safe commands (output never contains real values):
                                                vault and write FILE.template
   python3 .gatekeeper/vault.py mask FILE              replace leaked real values in FILE
                                                with placeholders
-  python3 .gatekeeper/vault.py scan FILE              report secrets found in FILE (names only)
+  python3 .gatekeeper/vault.py scan FILE|DIR          report secrets found in a file or a whole
+                                               folder (kinds only, values hidden)
 
 Switching the guard (agent-safe, also available as /gatekeeper:disable and /gatekeeper:enable):
   python3 .gatekeeper/vault.py disable                turn Gatekeeper off for this project
@@ -65,6 +66,8 @@ Hook entry points (used by the Claude Code plugin):
   vault.py hook-display   MessageDisplay: show real values on screen (display only)
 """
 import fnmatch
+import glob
+import time
 import getpass
 import ipaddress
 import json
@@ -137,24 +140,52 @@ def ensure_vault_dir(root):
     return d
 
 
-def load_vault(root):
+class VaultCorrupt(Exception):
+    pass
+
+
+def _read_vault_raw(root):
+    """The whole vault file as a dict, or raise VaultCorrupt. Missing file = {}."""
     p = os.path.join(vault_dir(root), VAULT_FILE)
     if not os.path.exists(p):
         return {}
     try:
         with open(p) as f:
             data = json.load(f)
-        return {k: str(v) for k, v in data.items() if NAME_RE.match(k)}
-    except (OSError, ValueError):
+    except ValueError:
+        raise VaultCorrupt(p)
+    if not isinstance(data, dict):
+        raise VaultCorrupt(p)
+    return data
+
+
+def load_vault(root):
+    try:
+        data = _read_vault_raw(root)
+    except (VaultCorrupt, OSError):
         return {}
+    return {k: str(v) for k, v in data.items() if NAME_RE.match(k)}
 
 
 def save_vault(root, data):
+    """Write the vault. Keys we don't manage (lowercase ones written by hand) are kept, and a vault that
+    can't be parsed is never overwritten: it's kept as vault.json.corrupt-<time> and saving stops."""
     d = ensure_vault_dir(root)
     p = os.path.join(d, VAULT_FILE)
+    try:
+        existing = _read_vault_raw(root)
+    except VaultCorrupt:
+        bak = "%s.corrupt-%d" % (p, int(time.time()))
+        shutil.copy2(p, bak)
+        os.chmod(bak, 0o600)
+        print("Gatekeeper: %s is not valid JSON, so nothing was saved. It was backed up to %s. Fix or "
+              "restore it, then try again." % (p, bak), file=sys.stderr)
+        sys.exit(3)
+    merged = {k: v for k, v in existing.items() if not NAME_RE.match(k)}
+    merged.update(data)
     tmp = p + ".tmp"
     with open(tmp, "w") as f:
-        json.dump(data, f, indent=2, sort_keys=True)
+        json.dump(merged, f, indent=2, sort_keys=True)
     os.chmod(tmp, 0o600)
     os.replace(tmp, p)
 
@@ -242,6 +273,10 @@ def is_allowed(value, allow):
         e = entry.strip().lower()
         if not e:
             continue
+        if e.endswith("!"):
+            e = e[:-1]  # a broad entry the user confirmed
+        elif too_broad_allow(e):
+            continue  # 'com' or 'amazonaws.com' in the allow list must not switch detection off
         if ip is not None and re.fullmatch(r"[\d.]+/\d{1,2}", e):
             try:
                 if ip in ipaddress.ip_network(e, strict=False):
@@ -306,11 +341,31 @@ def substitute(text, vault, quote=False):
     return PLACEHOLDER_RE.sub(repl, text), missing
 
 
-def mask(text, vault):
-    # Longest values first so a value inside another is not half-masked.
+def _encoded_forms(value):
+    """The value as commands commonly print it: raw, base64, URL-encoded, JSON-escaped."""
+    import base64
+    import urllib.parse
+    raw = value.encode("utf-8")
+    forms = {value, urllib.parse.quote(value, safe=""), urllib.parse.quote_plus(value),
+             json.dumps(value)[1:-1]}
+    for enc in (base64.b64encode, base64.urlsafe_b64encode):
+        b = enc(raw).decode("ascii")
+        forms.update({b, b.rstrip("=")})
+    return sorted((f for f in forms if f), key=len, reverse=True)
+
+
+def mask(text, vault, encoded=False):
+    """Replace vault values in TEXT with {{NAME}}. Values of 3 characters match as whole words only;
+    with ENCODED, base64 / URL / JSON-escaped forms are masked too."""
     for name, value in sorted(vault.items(), key=lambda kv: -len(kv[1])):
-        if len(value) >= 4:
-            text = text.replace(value, "{{%s}}" % name)
+        if len(value) < 3:
+            continue
+        forms = _encoded_forms(value) if encoded and len(value) >= 4 else [value]
+        for form in forms:
+            if len(form) >= 4:
+                text = text.replace(form, "{{%s}}" % name)
+            else:
+                text = re.sub(r"(?<![\w])%s(?![\w])" % re.escape(form), "{{%s}}" % name, text)
     return text
 
 
@@ -329,6 +384,7 @@ DB_HOST = re.compile(
     r"redislabs\.com|aivencloud\.com|cockroachlabs\.cloud|db\.ondigitalocean\.com|"
     r"elephantsql\.com|firebaseio\.com)\b"
 )
+EMAIL_DOMAIN = re.compile(r"(?<=[\w.+-])@((?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,24})(?![\w-])")
 HOSTNAME = re.compile(r"(?<![\w@.-])((?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,24})(?::(\d{2,5}))?(?![\w-])")
 INFRA_WORDS = {
     "rds", "db", "dbs", "database", "databases", "mysql", "mariadb", "postgres", "postgresql", "pg", "psql",
@@ -474,7 +530,9 @@ def domain_like(host, strong=False):
         return False
     if strong:
         return True
-    if tld not in COMMON_TLDS:
+    if labels[0] in CODE_REF_ROOTS:
+        return False  # config.db.host, process.env.name
+    if tld not in COMMON_TLDS and not (len(labels) >= 3 and len(tld) == 2 and labels[-2] not in CODE_WORDS):
         return False
     if len(labels) == 2 and (tld in AMBIGUOUS_TLDS or labels[0] in CODE_WORDS):
         return False
@@ -634,7 +692,7 @@ def rule_findings(text, rules):
         name = RULE_KINDS[kind][0]
         if kind == "domain":
             dom = re.escape(pat.lower().lstrip("*.").rstrip("."))
-            rx = re.compile(r"(?<![\w@.-])(?:[A-Za-z0-9_-]+\.)*" + dom + r"(?![\w-])", re.I)
+            rx = re.compile(r"(?<![\w.-])(?:[A-Za-z0-9_-]+\.)*" + dom + r"(?![\w-])", re.I)
         elif kind in ("host", "rds", "redis", "alb", "endpoint", "name"):
             rx = _glob_regex(pat)
         elif kind == "text":
@@ -691,11 +749,14 @@ TOKENS = [
     ("PRIVATE_KEY", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----")),
 ]
 SECRET_KEY_NAMES = re.compile(
-    r"(PASS|PASSWORD|PASSWD|PWD|SECRET|TOKEN|API_?KEY|PRIVATE_KEY|ACCESS_KEY|CREDENTIAL|"
+    r"(PASS|PASSWORD|PASSWD|PWD|SECRET|TOKEN|API[_-]?KEY|PRIVATE_KEY|ACCESS_KEY|CREDENTIAL|"
     r"DSN|DATABASE_URL|DB_URL|CONNECTION_STRING|DB_HOST|DB_USER|HOST|SERVER_IP|IP_ADDRESS|ENDPOINT)",
     re.I,
 )
-KV_LINE = re.compile(r"(?m)^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|:\s)\s*(.+?)\s*$")
+KV_LINE = re.compile(r"(?m)^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_-]*)\s*(?:=|:\s)\s*(.+?)\s*$")
+BEARER = re.compile(r"(?i)\b(?:authorization\s*[:=]\s*)?(?:bearer|token|basic)\s+([A-Za-z0-9._~+/=-]{12,})")
+SAID_SECRET = re.compile(r"(?i)\b(password|passwd|passcode|secret|api[ _-]?key|token|pin)\s+(?:is|=|:)\s*"
+                         r"[\"']?([^\s\"',;]{4,})")
 KV_INLINE = re.compile(r"(?:^|(?<=[\s,;(]))([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s,;)]+)")
 HARMLESS_VALUES = {"", "true", "false", "null", "none", "localhost", "127.0.0.1", "0.0.0.0",
                    "changeme", "xxx", "your_value_here", "example"}
@@ -723,7 +784,16 @@ def _is_plain_setting(v):
             or bool(re.fullmatch(r"\d{1,5}", v)))
 
 
-def detect(text, vault=None, allow=frozenset(), watch=(), protect=None, rules=()):
+CODE_REF_ROOTS = {"process", "config", "this", "self", "window", "document", "os", "sys", "module", "exports",
+                  "props", "state", "req", "res", "request", "response", "env", "settings", "import", "ctx",
+                  "options", "opts", "args", "params"}
+CODE_REF = re.compile(r"^(?:process\.env|os\.environ|import\.meta\.env|(?:%s)\.)|\(\)?;?$" % "|".join(
+    ["process", "config", "this", "self", "window", "settings", "env", "ctx", "options", "opts", "args", "params",
+     "props", "state", "req", "res"]))
+DEFANG = re.compile(r"\[\.\]|\(\.\)|\[dot\]|\(dot\)", re.I)
+
+
+def detect(text, vault=None, allow=frozenset(), watch=(), protect=None, rules=(), kv=True):
     """Return a list of (suggested_name, value) for secrets found in text.
 
     PROTECT switches categories on/off (see DEFAULT_PROTECT); ALLOW is the guard-allow.txt set
@@ -733,6 +803,19 @@ def detect(text, vault=None, allow=frozenset(), watch=(), protect=None, rules=()
     p.update(protect or {})
     found = []
     seen = set()
+    # Defanged forms (78[.]23[.]42[.]3, host(dot)com): check the refanged text too, and store the value
+    # as it was written so the rewrite finds it.
+    refanged = DEFANG.sub(".", text)
+    if refanged != text:
+        extra = detect(refanged, vault, allow, watch, protect, rules, kv)
+        found_defanged = []
+        for n, v in extra:
+            rx = r"(?:\[\.\]|\(\.\)|\[dot\]|\(dot\)|\.)".join(re.escape(part) for part in v.split("."))
+            m = re.search(rx, text, re.I)
+            if m and m.group(0) != v:
+                found_defanged.append((n, m.group(0)))
+                seen.add(m.group(0))
+        found.extend(found_defanged)
 
     def watched(v):
         h = _host_of(v)
@@ -754,6 +837,8 @@ def detect(text, vault=None, allow=frozenset(), watch=(), protect=None, rules=()
     for name, value in (vault or {}).items():
         if len(value) >= 4 and value in text:
             add(name, value)
+        elif len(value) == 3 and re.search(r"(?<![\w])%s(?![\w])" % re.escape(value), text):
+            add(name, value)
     for name, value in rule_findings(text, rules):
         add(name, value)
     if p["secrets"]:
@@ -764,11 +849,23 @@ def detect(text, vault=None, allow=frozenset(), watch=(), protect=None, rules=()
             scheme = uri.split("://", 1)[0].lower()
             add("DATABASE_URL" if scheme.startswith(("postgres", "mysql", "mongodb", "redis", "mssql",
                                                      "sqlserver", "amqp")) else "SECRET_URL", uri)
-        for rx in (KV_LINE, KV_INLINE):
+        for rx in ((KV_LINE, KV_INLINE) if kv else ()):
             for m in rx.finditer(text):
                 key, value = m.group(1), m.group(2)
+                if (PLACEHOLDER_RE.search(value) or re.match(r"\$\{?[A-Za-z_]", value)
+                        or CODE_REF.search(value.strip("\"';,"))):
+                    continue  # already a placeholder or a variable reference, maybe with words after it
                 if SECRET_KEY_NAMES.search(key):
-                    add(key.upper(), value, hostish=True)
+                    add(re.sub(r"[^A-Z0-9_]", "_", key.upper()), value, hostish=True)
+        for m in BEARER.finditer(text):
+            if re.search(r"\d", m.group(1)) and not PLACEHOLDER_RE.search(m.group(1)):
+                add("BEARER_TOKEN", m.group(1))
+        for m in SAID_SECRET.finditer(text):
+            v = m.group(2)
+            if PLACEHOLDER_RE.search(v) or _is_placeholder(v):
+                continue
+            if re.search(r"\d", v) or (len(v) >= 8 and not v.isalpha()):
+                add(re.sub(r"\W+", "_", m.group(1).upper()).strip("_"), v)
         for name, rx in TOKENS[:-1]:
             for m in rx.finditer(text):
                 add(name, m.group(0))
@@ -778,6 +875,9 @@ def detect(text, vault=None, allow=frozenset(), watch=(), protect=None, rules=()
             add("RDS_ENDPOINT" if ".rds.amazonaws.com" in v.lower() else "DB_HOST", v)
     for m in CONTEXT_HOST.finditer(text):
         host = m.group(1)
+        nxt = text[m.end(1):m.end(1) + 1]
+        if (nxt and (nxt.isalnum() or nxt in "_(")) or host.split(".", 1)[0].lower() in CODE_REF_ROOTS:
+            continue  # process.env.DB_HOST, config.db.host(): code, not a host name
         last = host.rsplit(".", 1)[-1].lower()
         if (last.isalpha() and len(last) >= 2 and last not in FILE_EXTENSIONS
                 and not re.fullmatch(r"\d+(\.\d+)+", host)):
@@ -811,10 +911,18 @@ def detect(text, vault=None, allow=frozenset(), watch=(), protect=None, rules=()
                 add("SERVER_HOST", m.group(0), hostish=True)
         elif p["domains"] and domain_like(host):
             add("DOMAIN", m.group(0), hostish=True)
+    for m in EMAIL_DOMAIN.finditer(text):
+        host = m.group(1)
+        if watched(host) or (p["domains"] and domain_like(host)):
+            add("DOMAIN", host, hostish=True)
     for m in IPV4.finditer(text):
         ip = m.group(1)
-        if re.search(r"(?i)\b(?:v|ver|version|release|rev)\s*$", text[max(0, m.start(1) - 9):m.start(1)]):
-            continue  # "version 1.2.3.4" is a version number
+        if re.search(r"(?i)\b(?:v|ver|versions?|releases?|rev)\s*[:=]?\s*$", text[max(0, m.start(1) - 12):m.start(1)]):
+            continue  # "version 1.2.3.4" / "versions: 1.2.3.4" is a version number
+        try:
+            ipaddress.ip_address(ip)
+        except ValueError:
+            continue  # 999.999.999.999 is not an address
         if re.match(r"^(127\.|0\.|255\.|169\.254\.)", ip):
             continue
         if PRIVATE_IP.match(ip):
@@ -883,18 +991,41 @@ def store_findings(root, findings):
 SAFE_ENV_SUFFIXES = (".example", ".sample", ".template", ".dist", ".defaults")
 
 
-def is_protected_path(path):
-    base = os.path.basename(path.rstrip("/"))
-    norm = path.replace("\\", "/")
-    if norm.endswith("/" + VAULT_DIR + "/" + VAULT_FILE) or norm == VAULT_DIR + "/" + VAULT_FILE:
+CREDENTIAL_FILES = {"credentials.json", "credentials", "service-account.json", "serviceaccount.json",
+                    "client_secret.json", "client_secrets.json", "secrets.json", "secrets.yml", "secrets.yaml",
+                    ".npmrc", ".pypirc", ".netrc", ".pgpass", ".my.cnf", ".git-credentials", "credentials.csv",
+                    "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"}
+GATEKEEPER_PRIVATE = {"vault.json", "guard-rules.txt", "rules.txt", "config.json", "guard-allow.txt",
+                      "guard-watch.txt", "guard.log", "last-reply.revealed.md"}
+
+
+def _path_parts(path):
+    return [p for p in path.replace("\\", "/").split("/") if p and p != "."]
+
+
+def is_protected_path(path, write=False):
+    """Paths Claude may not read (and with WRITE, may not change). Case-insensitive, because macOS and
+    Windows treat .ENV and .env as the same file."""
+    parts = [p.lower() for p in _path_parts(path)]
+    if not parts:
+        return False
+    base = parts[-1]
+    if VAULT_DIR in parts[:-1]:
+        if write:
+            return True  # nothing inside .gatekeeper/ is Claude's to change
+        if base in GATEKEEPER_PRIVATE or base.endswith(".revealed.md") or base.startswith("vault.json"):
+            return True
+    if base == RULES_PROJECT_FILE:
         return True
     if fnmatch.fnmatch(base, "*.revealed.*") or base.endswith(".revealed"):
         return True
-    if base == RULES_PROJECT_FILE or (base in (RULES_LOCAL_FILE, "rules.txt") and "/" + VAULT_DIR + "/" in norm):
-        return True
     if re.fullmatch(r"\.env(\..+)?", base) and not base.endswith(SAFE_ENV_SUFFIXES):
         return True
-    if base in ("id_rsa", "id_ed25519", "id_ecdsa") or base.endswith((".pem", ".key", ".p12", ".pfx")):
+    if base.endswith(".env") and not base.startswith((".env.",)) and base != ".env":
+        return True  # prod.env, secrets.env
+    if re.search(r"\.env\.[\w.-]+$", base) and not base.endswith(SAFE_ENV_SUFFIXES):
+        return True  # app.env.local
+    if base in CREDENTIAL_FILES or base.endswith((".pem", ".key", ".p12", ".pfx", ".jks", ".keystore")):
         return True
     return False
 
@@ -973,7 +1104,22 @@ def copy_to_clipboard(text):
     return False
 
 
-VERSION = "2.0.1"
+RELEASE = "2.2.0"  # keep equal to .claude-plugin/plugin.json (a test checks it)
+
+
+def _plugin_version():
+    here = os.path.dirname(os.path.abspath(__file__))
+    for cand in (os.path.join(here, "..", ".claude-plugin", "plugin.json"),
+                 os.path.join(os.environ.get("CLAUDE_PLUGIN_ROOT", ""), ".claude-plugin", "plugin.json")):
+        try:
+            with open(cand) as f:
+                return json.load(f)["version"]
+        except (OSError, ValueError, KeyError):
+            continue
+    return RELEASE
+
+
+VERSION = _plugin_version()
 GUARD_LOG = "guard.log"
 TERMINAL_APPS = {  # TERM_PROGRAM value -> macOS process names
     "Apple_Terminal": ["Terminal"], "iTerm.app": ["iTerm2", "iTerm"], "vscode": ["Code", "Cursor", "Windsurf"],
@@ -1218,7 +1364,7 @@ def _gui_available():
 
 def ask_choice(summary):
     """Show a native picker. Returns a CHOICES key, "manual" on cancel, or None if no dialog is possible."""
-    forced = os.environ.get("GATEKEEPER_TEST_CHOICE")  # for automated tests only
+    forced = os.environ.get("GATEKEEPER_TEST_CHOICE") if os.environ.get("GATEKEEPER_TESTING") == "1" else None
     if forced:
         return forced
     if not _gui_available():
@@ -1259,10 +1405,45 @@ def _autosend_note(root):
             % problem) if problem else ""
 
 
+def _starts_with_tag(text, tag):
+    """'#guard-off now' and '#guard-off' match; '#guard-offline' does not."""
+    return text.lower().startswith(tag) and (len(text) == len(tag) or text[len(tag)].isspace())
+
+
+def too_broad_allow(value):
+    """Allow entries that would switch off whole swathes of detection: a bare TLD ('com'), a public
+    suffix or cloud provider domain ('amazonaws.com'), or a huge IP range (/0 to /7)."""
+    v = value.strip().lower().lstrip("*.").rstrip(".")
+    if not v:
+        return True
+    if re.fullmatch(r"[\d.]+/(\d{1,2})", v):
+        return int(v.rsplit("/", 1)[1]) < 8
+    if "." not in v and not re.fullmatch(r"[\d.]+", v):
+        return True
+    host = _host_of(v)
+    if host in BROAD_SUFFIXES:
+        return True
+    labels = host.split(".")
+    return len(labels) == 2 and len(labels[0]) <= 3 and labels[1] in ("uk", "in", "au", "nz", "jp", "za", "br")
+
+
+BROAD_SUFFIXES = {"amazonaws.com", "amazon.com", "aws.amazon.com", "azure.com", "windows.net",
+                  "cloudapp.net", "azurewebsites.net", "googleapis.com", "appspot.com", "cloudfunctions.net",
+                  "mongodb.net", "herokuapp.com", "vercel.app", "netlify.app", "supabase.co", "neon.tech",
+                  "elb.amazonaws.com", "rds.amazonaws.com", "cache.amazonaws.com", "compute.amazonaws.com",
+                  "cloudfront.net", "digitaloceanspaces.com", "upstash.io", "railway.app", "render.com",
+                  "co.in", "co.uk", "com.au", "co.nz", "co.jp", "co.za", "com.br", "github.io", "pages.dev"}
+
+
 def _tag_admin(root, what, args):
     if what == "allow":
         if not args:
             return "Usage: #guard-allow VALUE [VALUE ...]  (a domain, *.domain, URL, IP or IP range like 10.0.0.0/8)"
+        broad = [a for a in args if too_broad_allow(a) and not a.endswith("!")]
+        if broad:
+            return ("Not allowed, too broad: %s. That would let every matching host through, including database "
+                    "endpoints. Allow the exact host or your own domain instead (e.g. api.yourapp.in). If you "
+                    "really mean it, add a ! at the end: #guard-allow %s!" % (", ".join(broad), broad[0]))
         added = add_allow(root, args)
         msg = ("Gatekeeper will let these through in this project (saved in .gatekeeper/guard-allow.txt):\n  "
                + "\n  ".join(args) + ("" if added else "\n(they were already allowed)"))
@@ -1361,6 +1542,8 @@ def hook_stop():
     root = project_root(data.get("cwd"))
     if load_config(root).get("hide_turn"):
         _set_config_key(root, "hide_turn", None)
+    if load_config(root).get("disable_requested"):
+        _set_config_key(root, "disable_requested", None)
     if get_mode(root) == "off":
         return 0
     vault = load_vault(root)
@@ -1460,6 +1643,11 @@ def hook_prompt():
     prompt = data.get("prompt") or ""
     root = project_root(data.get("cwd"))
     stripped = prompt.lstrip()
+    # /gatekeeper:disable is the user's own request: let the skill's `vault.py disable` through this turn.
+    if re.match(r"/gatekeeper:disable\b", stripped) and os.path.isdir(vault_dir(root)):
+        _set_config_key(root, "disable_requested", True)
+    elif os.path.isdir(vault_dir(root)) and load_config(root).get("disable_requested"):
+        _set_config_key(root, "disable_requested", None)
     front_app = frontmost_app()
 
     # Show Claude's last reply with real values: the tag never reaches Claude.
@@ -1478,7 +1666,7 @@ def hook_prompt():
 
     # Mode-switch tags at the start of a message, for example "#guard-auto".
     for tag, mode in sorted(TAG_MODES.items(), key=lambda kv: -len(kv[0])):
-        if stripped.startswith(tag):
+        if _starts_with_tag(stripped, tag):
             set_mode(root, mode)
             mode = get_mode(root)
             stripped = stripped[len(tag):].lstrip()
@@ -1509,7 +1697,7 @@ def hook_prompt():
     if sid and load_config(root).get("off_told_session") == sid:
         _set_config_key(root, "off_told_session", None)
         back_on = BACK_ON_CONTEXT
-    if stripped.startswith(BYPASS_TAG):
+    if _starts_with_tag(stripped, BYPASS_TAG):
         return 0
 
     vault = load_vault(root)
@@ -1627,6 +1815,127 @@ def _deny(reason):
     return 0
 
 
+VAULT_CALL = re.compile(r"(?:^|[\s;&|(])(?:\S*/)?vault\.py\s+([\w-]+)")
+AGENT_VAULT_CMDS = {"run", "render", "import", "envset", "mask", "scan", "list", "init", "doctor", "status",
+                    "version", "help", "enable"}
+USER_ONLY_CMDS = {"set", "reveal", "remove", "last", "rules", "allow", "unallow", "protect", "mode",
+                  "showreal", "autoreveal", "disable", "watch", "unwatch"}
+SEGMENT_SPLIT = re.compile(r"\|\||&&|[;|&\n]")
+
+
+def split_segments(cmd):
+    """Split a shell command on ; && || | & and newlines outside quotes. $(...) and backticks become
+    segments of their own too."""
+    segs, cur, q, i = [], [], None, 0
+    while i < len(cmd):
+        c = cmd[i]
+        if q:
+            cur.append(c)
+            if c == q:
+                q = None
+            elif c == "\\" and q == '"' and i + 1 < len(cmd):
+                cur.append(cmd[i + 1])
+                i += 1
+            i += 1
+            continue
+        if c in "'\"":
+            q = c
+            cur.append(c)
+        elif cmd.startswith(("&&", "||"), i):
+            segs.append("".join(cur)); cur = []; i += 1
+        elif c in ";|&\n`":
+            segs.append("".join(cur)); cur = []
+        elif cmd.startswith("$(", i):
+            segs.append("".join(cur)); cur = []; i += 1
+        elif c == ")":
+            segs.append("".join(cur)); cur = []
+        else:
+            cur.append(c)
+        i += 1
+    segs.append("".join(cur))
+    return [x for x in segs if x.strip()]
+GLOB_CHARS = re.compile(r"[*?\[]")
+
+
+def _shell_tokens(segment):
+    try:
+        toks = shlex.split(segment, comments=False, posix=True)
+    except ValueError:
+        toks = segment.split()
+    out = []
+    for t in toks:
+        t = re.sub(r"^(?:\d?>>?|<|&>)", "", t)  # redirections: >file, 2>file, <file
+        if "=" in t and re.match(r"^[A-Za-z_][\w-]*=", t):
+            t = t.split("=", 1)[1]  # VAR=path and --opt=path
+        elif t.startswith("--") and "=" in t:
+            t = t.split("=", 1)[1]
+        if t:
+            out.append(t)
+    return out
+
+
+def _token_hits_protected(tok, cwd, rendered):
+    if is_protected_path(tok) or _is_rendered(tok, cwd, rendered):
+        return True
+    # Code passed inline (python -c, node -e): check the string literals inside it as paths.
+    if "(" in tok:
+        for lit in re.findall(r"""["']([^"'\s]+)["']""", tok):
+            if lit != tok and _token_hits_protected(lit, cwd, rendered):
+                return True
+    parts = [p.lower() for p in _path_parts(tok)]
+    if VAULT_DIR in parts and parts[-1] != "vault.py":
+        return True  # .gatekeeper/... other than the helper itself
+    if GLOB_CHARS.search(tok):
+        try:
+            matches = glob.glob(os.path.join(cwd, tok) if not os.path.isabs(tok) else tok)
+        except re.error:
+            matches = []
+        if any(is_protected_path(m) or _is_rendered(m, cwd, rendered) for m in matches):
+            return True
+        base = tok.replace("\\", "/").rsplit("/", 1)[-1]
+        for probe in (".env", ".env.local", ".env.production", "vault.json", "last-reply.revealed.md",
+                      "gatekeeper.rules", "id_rsa", "x.pem", "credentials.json"):
+            if fnmatch.fnmatch(probe, base) and base not in ("*", "*.*"):
+                return True
+    return False
+
+
+def _is_rendered(path, cwd, rendered):
+    if not rendered:
+        return False
+    ap = os.path.realpath(os.path.join(cwd, path))
+    return ap in rendered
+
+
+def rendered_files(root):
+    return set(load_config(root).get("rendered_files") or [])
+
+
+def _remember_rendered(root, out):
+    files = rendered_files(root)
+    files.add(os.path.realpath(out))
+    _set_config_key(root, "rendered_files", sorted(files))
+
+
+def _tool_findings(root, text, vault, strict_ips=True):
+    """Secrets in what Claude is about to run or write: vault values, tokens, credential URIs, database
+    hosts, org rules, AWS account IDs and IP addresses. Plain domains and KEY=value pairs are left out
+    so ordinary code can still be written."""
+    prot = dict(get_protect(root))
+    prot.update({"domains": False, "endpoints": False})
+    if not strict_ips:
+        prot["private_ips"] = False
+    found = detect(text, vault, load_allowlist(root), load_watchlist(root), prot, load_rules(root), kv=False)
+    return [(n, v) for n, v in found if not PLACEHOLDER_RE.fullmatch(v)]
+
+
+def _deny_found(found):
+    names = ", ".join(sorted({n for n, _ in found}))
+    return _deny("Secrets guard: this contains a real credential (%s). Use {{NAME}} placeholders and run it with "
+                 "`python3 .gatekeeper/vault.py run -- \"...\"`. If the value isn't stored yet, ask the user to "
+                 "send it in a message (the guard stores it) or run `vault.py set NAME`." % names)
+
+
 def hook_tool():
     try:
         data = json.load(sys.stdin)
@@ -1635,39 +1944,80 @@ def hook_tool():
     root = project_root(data.get("cwd"))
     if get_mode(root) == "off":
         return 0
+    cwd = data.get("cwd") or root
     tool = data.get("tool_name") or ""
     ti = data.get("tool_input") or {}
-    advice = ("Secrets guard: off-limits (holds real credentials). Use {{NAME}} placeholders with "
-              "`python3 .gatekeeper/vault.py run -- \"...\"` or `render TEMPLATE OUT`; to change a .env, `envset KEY 'value with {{NAME}}'`; to protect one, `import .env`.")
+    rendered = rendered_files(root)
+    vault = load_vault(root)
+    advice = ("Secrets guard: off-limits (holds real credentials or Gatekeeper settings). Use {{NAME}} "
+              "placeholders with `python3 .gatekeeper/vault.py run -- \"...\"` or `render TEMPLATE OUT`; to "
+              "change a .env, `envset KEY 'value with {{NAME}}'`; to protect one, `import .env`.")
+    user_only = ("Secrets guard: that vault.py command changes what Gatekeeper protects or shows real values, "
+                 "so only the user can run it. Ask the user to run it in their own terminal (or, to switch "
+                 "the guard off, to send a message starting with #guard-disable).")
     if tool in ("Read", "Edit", "Write", "MultiEdit", "NotebookEdit"):
         path = ti.get("file_path") or ti.get("notebook_path") or ""
-        if path and is_protected_path(path):
+        writing = tool != "Read"
+        if path and (is_protected_path(path, write=writing) or _is_rendered(path, cwd, rendered)):
             return _deny(advice)
+        if writing:
+            parts = [ti.get("content"), ti.get("new_string"), ti.get("new_source")]
+            parts += [e.get("new_string") for e in (ti.get("edits") or []) if isinstance(e, dict)]
+            text = "\n".join(p for p in parts if isinstance(p, str))
+            if text:
+                found = _tool_findings(root, text, vault, strict_ips=False)
+                if found:
+                    return _deny_found(found)
     elif tool in ("Grep", "Glob"):
         for key in ("path", "glob", "pattern"):
             v = ti.get(key) or ""
             if tool == "Grep" and key == "pattern":
                 continue
-            if v and is_protected_path(v):
+            if v and _token_hits_protected(v, cwd, rendered):
                 return _deny(advice)
     elif tool == "Bash":
         cmd = ti.get("command") or ""
-        uses_vault = re.search(r"vault\.py\s+(run|render|import|envset|mask|scan|list|init|doctor)\b", cmd)
-        if uses_vault:
-            inner = cmd.split("run", 1)[1] if uses_vault.group(1) == "run" else ""
-            if inner and (BASH_PROTECTED.search(inner) or BASH_ENV_DUMP.search(inner)):
-                return _deny(advice)
-            return 0
-        if re.search(r"vault\.py\s+(set|reveal|remove|last|rules)\b", cmd):
-            return _deny("Secrets guard: `set`, `reveal`, `last`, `remove` and `rules` are for the user to run in their own "
-                         "terminal. Ask the user to run it.")
-        if BASH_PROTECTED.search(cmd) or BASH_ENV_DUMP.search(cmd):
+        if BASH_ENV_DUMP.search(cmd):
             return _deny(advice)
-        vault = load_vault(root)
-        if any(len(v) >= 4 and v in cmd for v in vault.values()):
-            return _deny("Secrets guard: this command contains a real credential value. Use its {{NAME}} "
-                         "placeholder with `python3 .gatekeeper/vault.py run -- \"...\"` instead.")
+        for m in VAULT_CALL.finditer(cmd):
+            sub = m.group(1).lower()
+            if sub in USER_ONLY_CMDS and not (sub == "disable" and _disable_authorised(root)):
+                return _deny(user_only)
+        # vault.py run -- "inner": check the inner command like any other.
+        for seg in split_segments(cmd):
+            seg = seg.strip()
+            if not seg:
+                continue
+            vm = VAULT_CALL.search(seg)
+            toks = _shell_tokens(seg)
+            if vm:
+                sub = vm.group(1).lower()
+                if sub not in AGENT_VAULT_CMDS and sub not in USER_ONLY_CMDS:
+                    continue
+                # The helper's own file arguments (import .env, envset ... .env, render T .env) are fine;
+                # only `run` carries a command of its own.
+                if sub == "run":
+                    inner = seg.split("run", 1)[1].lstrip(" -")
+                    for t in _shell_tokens(inner):
+                        for part in split_segments(t):
+                            for tok in _shell_tokens(part):
+                                if _token_hits_protected(tok, cwd, rendered):
+                                    return _deny(advice)
+                continue
+            for tok in toks[1:] if toks else []:
+                if _token_hits_protected(tok, cwd, rendered):
+                    return _deny(advice)
+            if toks and _token_hits_protected(toks[0], cwd, rendered):
+                return _deny(advice)
+        found = _tool_findings(root, cmd, vault)
+        if found:
+            return _deny_found(found)
     return 0
+
+
+def _disable_authorised(root):
+    """True while the user's latest message was /gatekeeper:disable (cleared when Claude's reply ends)."""
+    return bool(load_config(root).get("disable_requested"))
 
 
 def hook_session():
@@ -1806,7 +2156,7 @@ def cmd_run(root, argv):
     proc = subprocess.run(real, shell=True, cwd=os.getcwd(), env=env,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     out = proc.stdout.decode("utf-8", errors="replace")
-    sys.stdout.write(mask(out, vault))
+    sys.stdout.write(mask(out, vault, encoded=True))
     if out and not out.endswith("\n"):
         sys.stdout.write("\n")
     return proc.returncode
@@ -1823,6 +2173,8 @@ def cmd_render(root, template, out, quiet_name=None):
     with open(out, "w") as f:
         f.write(filled)
     os.chmod(out, 0o600)
+    if not is_protected_path(out):
+        _remember_rendered(root, out)  # holds real values now: keep Claude out of it
     n = len(PLACEHOLDER_RE.findall(text))
     print("Wrote %s (%d placeholder(s) filled). Contents not shown." % (quiet_name or out, n))
     return 0
@@ -1940,7 +2292,8 @@ def cmd_import(root, path):
         for line in f:
             m = re.match(r"^(\s*(?:export\s+)?)([A-Za-z_][A-Za-z0-9_]*)(\s*=\s*)(.*)$", line.rstrip("\n"))
             if (not m or not m.group(4).strip() or _is_placeholder(_clean_value(m.group(4)))
-                    or _is_plain_setting(_clean_value(m.group(4)))):
+                    or (_is_plain_setting(_clean_value(m.group(4)))
+                        and not SECRET_KEY_NAMES.search(m.group(2)))):
                 out_lines.append(line.rstrip("\n"))
                 continue
             key, value = m.group(2).upper(), _clean_value(m.group(4))
@@ -1978,7 +2331,48 @@ def cmd_mask(root, path):
     return 0
 
 
+SCAN_SKIP_DIRS = {".git", "node_modules", "dist", "build", ".next", "out", "coverage", "venv", ".venv",
+                  "__pycache__", ".gatekeeper", "vendor", "target", ".turbo", ".cache"}
+
+
+def cmd_scan_dir(root, top):
+    """Scan every text file under TOP (skipping dependencies, builds and protected files). Kinds only."""
+    args = (load_vault(root), load_allowlist(root), load_watchlist(root), get_protect(root), load_rules(root))
+    hits = 0
+    for d, dirs, files in os.walk(top):
+        dirs[:] = sorted(x for x in dirs if x not in SCAN_SKIP_DIRS)
+        for fn in sorted(files):
+            fp = os.path.join(d, fn)
+            if is_protected_path(fp):
+                continue
+            try:
+                if os.path.getsize(fp) > 1_000_000:
+                    continue
+                with open(fp, encoding="utf-8") as f:
+                    text = f.read()
+            except (OSError, UnicodeDecodeError):
+                continue
+            found = detect(text, *args)
+            if found:
+                hits += 1
+                kinds = {}
+                for k, _ in found:
+                    kinds[k] = kinds.get(k, 0) + 1
+                print("%s: %s" % (os.path.relpath(fp, top),
+                                  ", ".join("%s x%d" % kv for kv in sorted(kinds.items()))))
+    if not hits:
+        print("No secrets found under %s." % top)
+        return 0
+    print("\n%d file(s) may hold secrets (values hidden). Claude can read these files: Gatekeeper only blocks "
+          "secret files by name. Review each one; to replace stored values with placeholders run "
+          "`python3 .gatekeeper/vault.py mask FILE`, or move a value into the vault with `set NAME` and use "
+          "{{NAME}} in the file." % hits)
+    return 1
+
+
 def cmd_scan(root, path):
+    if os.path.isdir(path):
+        return cmd_scan_dir(root, path)
     with open(path) as f:
         text = f.read()
     findings = detect(text, load_vault(root), load_allowlist(root), load_watchlist(root), get_protect(root), load_rules(root))
@@ -2076,6 +2470,12 @@ def main(argv):
             return 0
         if any(PLACEHOLDER_RE.search(v) for v in rest):
             print("Give the real value (domain, URL, IP or range), not a {{PLACEHOLDER}}.", file=sys.stderr)
+            return 2
+        broad = [v for v in rest if too_broad_allow(v) and not v.endswith("!")]
+        if broad:
+            print("Too broad, not added: %s (it would let every matching host through). Allow the exact host "
+                  "or your own domain, or add a ! at the end if you really mean it." % ", ".join(broad),
+                  file=sys.stderr)
             return 2
         add_allow(root, rest)
         print("Allowed in this project: %s" % ", ".join(rest))
