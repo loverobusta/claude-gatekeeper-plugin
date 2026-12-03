@@ -239,6 +239,23 @@ PRD Writer 1.6.0 still contains its own copy of the guard (in `.prd/`). Don't en
 
 Model routing (Opus for research, Sonnet for building, Haiku for quick questions) was removed from Gatekeeper in 2.0.0. It's still part of PRD Writer and [Gatekeeper Lite](https://github.com/loverobusta/gatekeeper-lite).
 
+## Update
+
+New versions come from this repository. Each release raises `version` in `.claude-plugin/plugin.json`; Claude Code only offers an update when that number changes.
+
+**Update by hand** (works anywhere, in your terminal):
+
+```bash
+claude plugin marketplace update loverobusta-gatekeeper
+claude plugin update gatekeeper@loverobusta-gatekeeper
+```
+
+Then restart Claude Code (or run `/reload-plugins` in a session). Inside a session you can do the same with `/plugin marketplace update loverobusta-gatekeeper`.
+
+**Update automatically:** auto-update is off by default for third-party marketplaces. Turn it on once: run `/plugin`, open **Marketplaces**, select `loverobusta-gatekeeper` and turn on auto-update. Claude Code then checks at startup and installs new versions; restart to use them. Teams can force it on with `"autoUpdate": true` for this marketplace in `extraKnownMarketplaces` in their managed settings.
+
+**Check your version:** `claude plugin list` shows the installed version. Your `.gatekeeper/` folder and stored values are not touched by updates.
+
 ## Uninstall
 
 **Only want it off for a while?** Run `/gatekeeper:disable` in a project instead; `/gatekeeper:enable` brings it back.
