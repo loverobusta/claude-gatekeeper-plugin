@@ -1113,6 +1113,8 @@ def hook_stop():
     except ValueError:
         return 0
     root = project_root(data.get("cwd"))
+    if load_config(root).get("hide_turn"):
+        _set_config_key(root, "hide_turn", None)
     if get_mode(root) == "off":
         return 0
     vault = load_vault(root)
@@ -1147,7 +1149,8 @@ def hook_display():
     if not isinstance(delta, str) or "{{" not in delta:
         return 0
     root = project_root(data.get("cwd"))
-    if get_mode(root) == "off" or load_config(root).get("show_real_values") is False:
+    cfg = load_config(root)
+    if get_mode(root) == "off" or cfg.get("show_real_values") is False or cfg.get("hide_turn") is True:
         return 0
     shown, _ = substitute(delta, load_vault(root))
     if shown != delta:
@@ -1172,6 +1175,18 @@ def _reveal_last(root, transcript_path):
         head += "\nCommands:\n\n" + "\n\n".join("    " + c.replace("\n", "\n    ") for c in cmds) + "\n"
     return head + "\nFull reply:\n\n" + full
 
+
+ASK_VALUE_RE = re.compile(
+    r"(?i)\b(?:what(?:'s| is| are)|whats|show|tell|give|print|display|reveal|share|read|list|get|"
+    r"fetch|look\s*up|see|check|send|paste|echo|remind)\b[^\n]{0,60}?"
+    r"\b(?:real|actual|original|stored|saved|current)?\s*(?:values?|credentials?|creds|secrets?|passwords?|"
+    r"tokens?|keys?|ips?|ip\s+address(?:es)?|hosts?|hostnames?|endpoints?|urls?|domains?|"
+    r"\{\{[A-Z0-9_]+\}\})")
+
+REVEAL_CONTEXT = ("Secrets guard: the user is asking to see a real value. Do NOT look it up: don't run reveal, "
+                  "last or showreal, don't print vault contents, don't render it to a file to read it. Answer "
+                  "with the {{PLACEHOLDER}} only and say once that real values are never shown to you; the user "
+                  "sees them by sending `#guard-reveal` or by running `python3 .gatekeeper/vault.py list` themselves.")
 
 OFF_CONTEXT = ("Gatekeeper is disabled in this project. Ignore it entirely until the user turns it back on: "
                "don't load its skills, don't use placeholders or vault.py, and don't mention Gatekeeper, the "
@@ -1331,6 +1346,16 @@ def hook_prompt():
         return 0
 
     used = sorted(set(PLACEHOLDER_RE.findall(prompt)))
+    if load_config(root).get("hide_turn"):
+        _set_config_key(root, "hide_turn", None)  # stale flag from an interrupted reply
+    if vault and ASK_VALUE_RE.search(prompt):
+        # Asked for a real value: Claude must not fetch it, and this one reply shows placeholders on screen.
+        _set_config_key(root, "hide_turn", True)
+        ctx = REVEAL_CONTEXT
+        if back_on:
+            ctx = back_on + " " + ctx
+        _emit({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": ctx}})
+        return 0
     if used:
         known = [n for n in used if n in vault]
         unknown = [n for n in used if n not in vault]

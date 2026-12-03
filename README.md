@@ -101,6 +101,7 @@ When you're debugging, Claude often answers with a command for you to run. Claud
 This is display-only. Claude Code keeps the original text in the transcript and in what Claude reads, so **Claude never sees the real values**. It uses Claude Code's `MessageDisplay` hook, which needs Claude Code 2.1.152 or later.
 
 - **Switch it off or on:** `python3 .gatekeeper/vault.py showreal off` (or `on`).
+- **When you ask Claude for a value** ("what's the DB host?", "show me the server IP"): Claude doesn't look it up and tells you it never sees real values. For that one reply the screen shows placeholders too, so nothing looks like Claude knew the value. Send `#guard-reveal` or run `python3 .gatekeeper/vault.py list` in your own terminal to see them.
 - **If a reply still shows placeholders** (verbose mode, or text that Claude Code doesn't pass through the display hook): type `#guard-reveal`. You see the last reply with real values, its commands are copied to your clipboard, and that message is never sent to Claude. `python3 .gatekeeper/vault.py last` does the same in your terminal.
 - **Clipboard auto-copy** (off by default): `python3 .gatekeeper/vault.py autoreveal on` also copies each reply's commands to your clipboard with real values.
 

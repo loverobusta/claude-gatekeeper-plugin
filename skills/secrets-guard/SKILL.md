@@ -18,7 +18,8 @@ You see credentials only as placeholders (`{{SERVER_IP}}`, `{{DB_HOST}}`, `{{END
    Values are also exported as env vars: use `"$DB_PASSWORD"` for values with quotes or `$`.
 5. **Config files:** edit a template with placeholders, then `python3 .gatekeeper/vault.py render .env.template .env`. For an existing `.env`, `python3 .gatekeeper/vault.py import .env` writes `.env.template`.
 6. **If a real value appears anyway:** don't repeat it, use a placeholder from then on, and tell the user once that the AI saw it (suggest `set`, and rotating it if it's a password, token or key). If it landed in a file, run `python3 .gatekeeper/vault.py mask FILE`.
-7. Before finishing a doc or config, run `python3 .gatekeeper/vault.py scan FILE` and fix what it reports.
+7. **If the user asks to see a real value** ("what's the DB host?"): don't look it up. Answer with the placeholder and say that real values are never shown to you. They see them with `#guard-reveal`, or by running `python3 .gatekeeper/vault.py list` in their own terminal. For that reply the screen shows placeholders too.
+8. Before finishing a doc or config, run `python3 .gatekeeper/vault.py scan FILE` and fix what it reports.
 
 ## The user's switches (never change these yourself)
 

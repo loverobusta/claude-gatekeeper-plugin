@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.2 (2026-12-03)
+
+- **Asking for a value no longer exposes it.** When you ask Claude to show, tell or print a real value (a host, IP, password, `{{NAME}}`), Claude is told not to look it up in the vault and to answer with the placeholder only. For that one reply the on-screen swap is held off, so replies show placeholders; see real values with `#guard-reveal` or `vault.py list` in your terminal. Normal replies still show real values on screen as before (`showreal`).
+
 ## 2.0.1 (2026-12-03)
 
 - README: a full **Uninstall** section. It covers saving your secrets first, removing the plugin and marketplace, cleaning `.gatekeeper/`, revealed files and `.gitignore` in each project, team settings, and macOS permissions.

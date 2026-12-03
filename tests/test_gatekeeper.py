@@ -262,6 +262,19 @@ class GatekeeperTest(unittest.TestCase):
         self.run_vault(["disable"])
         self.assertIsNone(self.hook("hook-display", {"delta": "ssh root@{{SERVER_IP}}\n"}))
 
+    def test_asking_for_a_value_does_not_expose_it(self):
+        self.hook("hook-prompt", {"prompt": "db is delta.cxsefv.rds.amazonaws.com"})
+        shown = {"delta": "Host: {{RDS_ENDPOINT}}\n"}
+        self.assertIn("delta.cxsefv", self.hook("hook-display", dict(shown))["hookSpecificOutput"]["displayContent"])
+        r = self.hook("hook-prompt", {"prompt": "what is the db host?"})
+        ctx = r["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("Do NOT look it up", ctx)
+        self.assertNotIn("cxsefv", json.dumps(r))
+        self.assertIsNone(self.hook("hook-display", dict(shown)))  # screen shows the placeholder this turn
+        self.hook("hook-stop", {"last_assistant_message": "Host: {{RDS_ENDPOINT}}"})
+        self.assertIn("delta.cxsefv", self.hook("hook-display", dict(shown))["hookSpecificOutput"]["displayContent"])
+        self.assertIsNone(self.hook("hook-prompt", {"prompt": "fix the failing login test"}))
+
 
 if __name__ == "__main__":
     unittest.main()
