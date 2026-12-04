@@ -226,3 +226,9 @@ Also found and fixed live:
 Not covered headless: the VS Code panel itself, and permission prompts (headless denies "ask"; the
 scratch project allowed `Bash(python3 .gatekeeper/vault.py:*)`). `--allowedTools` given on the command
 line isn't visible to the hook, so it isn't mirrored: those calls get "ask".
+
+### Steps 8–9 (2026-12-04)
+
+Version stays `2.6.0-dev` (step 8). README, CHANGELOG (2.6.0, unreleased) and the helper's usage text
+are updated. Left for the owner: test in VS Code with `claude --plugin-dir .`, then set `2.6.0` in
+`plugin.json` and `RELEASE`, date the CHANGELOG entry, merge and release.

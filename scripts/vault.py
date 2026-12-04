@@ -76,6 +76,11 @@ Hook entry points (used by the Claude Code plugin):
   vault.py hook-tool      PreToolUse gatekeeper
   vault.py hook-stop      Stop: keep the reply with real values for the user (and copy commands if on)
   vault.py hook-display   MessageDisplay: show real values on screen (display only)
+  vault.py hook-post      PostToolUse: file what a helper call saved, delete its one-time ticket
+
+Claude's helper calls (run, envset, render, import, mask, scan, status, disable, enable) only work with
+a one-time ticket that the PreToolUse hook adds; the vault itself (.gatekeeper/vault.enc.json, encrypted
+with the key in ~/.gatekeeper/keys/) is opened only by the hooks and by you in your own terminal.
 """
 import fnmatch
 import glob
