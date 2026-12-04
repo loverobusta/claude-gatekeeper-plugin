@@ -311,6 +311,135 @@ def vault_names(root):
         return []
 
 
+# ---------------------------------------------------------------- checking text against the vault by hash
+
+HASH_BUDGET = 120_000  # hashes per check (~70 ms); above it the values are decrypted and searched directly
+_ALNUM = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
+
+
+def decrypt_many(cs, key, workers=16):
+    """Decrypt several values with openssl processes running side by side (key through a pipe each)."""
+    out, pending = [None] * len(cs), list(enumerate(cs))
+    while pending:
+        batch, pending = pending[:workers], pending[workers:]
+        procs = []
+        for i, c in batch:
+            r, w = os.pipe()
+            os.write(w, key.hex().encode() + b"\n")
+            os.close(w)
+            p = subprocess.Popen(["openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-iter", "1000", "-md", "sha256",
+                                  "-pass", "fd:%d" % r, "-d", "-a", "-A"], stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(r,))
+            os.close(r)
+            procs.append((i, p, c))
+        for i, p, c in procs:
+            so, se = p.communicate((c + "\n").encode(), timeout=20)
+            if p.returncode != 0:
+                raise VaultCorrupt("openssl failed: %s" % se.decode(errors="replace").strip()[:200])
+            out[i] = so.decode()
+    return out
+
+
+class VaultIndex:
+    """The vault as hooks need it for checking: names, plus a way to find stored values in text by their keyed
+    hashes without decrypting anything. Behaves as a read-only collection of names (`n in idx`, len, iter)."""
+
+    def __init__(self, hkey, entries, opener=None):
+        self.hkey = hkey
+        self.entries = entries          # {name: (hash, length, weak)}
+        self.opener = opener            # () -> {name: value}, for texts too big to hash through
+        self._by_len = {}
+        for n, (h, ln, w) in entries.items():
+            self._by_len.setdefault(ln, {})[h] = (n, w)
+
+    def __contains__(self, name):
+        return name in self.entries
+
+    def __iter__(self):
+        return iter(self.entries)
+
+    def __len__(self):
+        return len(self.entries)
+
+    def keys(self):
+        return self.entries.keys()
+
+    def _hasher(self):
+        import hashlib
+        return hashlib.blake2b(key=self.hkey, digest_size=32)
+
+    def find(self, text, min_len=3, words_below=8, include_weak=False):
+        """[(name, value)] for stored values in TEXT: values of WORDS_BELOW characters or more anywhere,
+        shorter ones (from MIN_LEN) only as whole words. Weak values are skipped unless INCLUDE_WEAK."""
+        lens = sorted(ln for ln, hs in self._by_len.items() if ln >= min_len
+                      and any(include_weak or not w for _, w in hs.values()))
+        if not lens or not text:
+            return []
+        n = len(text)
+        work = sum(n for ln in lens if ln >= words_below) + sum(n // 4 for ln in lens if ln < words_below)
+        if work > HASH_BUDGET and self.opener:
+            return self._find_plain(text, min_len, words_below, include_weak)
+        base = self._hasher()
+        found, seen = [], set()
+        for ln in lens:
+            table = self._by_len[ln]
+            word = ln < words_below
+            for i in range(0, n - ln + 1):
+                if word and ((i and text[i - 1] in _ALNUM) or (i + ln < n and text[i + ln] in _ALNUM)):
+                    continue
+                part = text[i:i + ln]
+                h = base.copy()
+                h.update(part.encode())
+                hit = table.get(h.hexdigest())
+                if hit and (include_weak or not hit[1]) and part not in seen:
+                    seen.add(part)
+                    found.append((hit[0], part))
+        return found
+
+    def _find_plain(self, text, min_len, words_below, include_weak):
+        vals = self.opener()
+        found = []
+        for name, v in vals.items():
+            _, ln, w = self.entries.get(name, (None, len(v), False))
+            if len(v) < min_len or (w and not include_weak):
+                continue
+            if len(v) >= words_below:
+                if v in text:
+                    found.append((name, v))
+            elif re.search(r"(?<![A-Za-z0-9])%s(?![A-Za-z0-9])" % re.escape(v), text):
+                found.append((name, v))
+        return found
+
+
+def vault_index(root):
+    """VaultIndex for the project's vault. Raises VaultCorrupt or KeyError_ when it can't be opened."""
+    migrate_vault(root)
+    data = _read_vault_enc(root)
+    if data is None:
+        import hashlib
+        vals = {k: str(v) for k, v in _read_vault_raw(root).items() if NAME_RE.match(k)}
+        hkey = hashlib.sha256(b"gatekeeper plaintext vault").digest()
+        return VaultIndex(hkey, {k: (value_hash(v, hkey), len(v), is_weak_value(v)) for k, v in vals.items()},
+                          lambda: vals)
+    if not data["names"]:
+        return VaultIndex(b"", {})
+    ekey, hkey = vault_keys(data["salt"])
+    _check_key(data, ekey, _enc_path(root))
+    names = data["names"]
+    missing = [k for k, e in names.items() if "w" not in e]
+    weak = dict(zip(missing, (is_weak_value(v) for v in decrypt_many([names[k]["c"] for k in missing], ekey))))
+    entries = {k: (e["h"], e["len"], bool(e["w"]) if "w" in e else weak[k]) for k, e in names.items()}
+
+    def opener():
+        order = list(names)
+        vals = decrypt_many([names[k]["c"] for k in order], ekey)
+        for k, v in zip(order, vals):
+            if value_hash(v, hkey) != names[k]["h"]:
+                raise VaultCorrupt("%s: the stored value of %s doesn't match its check" % (_enc_path(root), k))
+        return dict(zip(order, vals))
+    return VaultIndex(hkey, entries, opener)
+
+
 def _write_enc(root, names, extra, salt, ekey):
     d = ensure_vault_dir(root)
     p = os.path.join(d, VAULT_ENC_FILE)
@@ -331,8 +460,9 @@ def _decrypt_all(root, data):
     ekey, hkey = vault_keys(data["salt"])
     _check_key(data, ekey, _enc_path(root))
     out = {}
-    for name, e in data["names"].items():
-        v = decrypt_value(e["c"], ekey)
+    order = list(data["names"])
+    for name, v in zip(order, decrypt_many([data["names"][k]["c"] for k in order], ekey)):
+        e = data["names"][name]
         if value_hash(v, hkey) != e["h"]:
             raise VaultCorrupt("%s: the stored value of %s doesn't match its check" % (_enc_path(root), name))
         out[name] = v
@@ -356,7 +486,8 @@ def _store_enc(root, existing, values, extra):
         v = str(v)
         h = value_hash(v, hkey)
         old = existing["names"].get(k)
-        names[k] = old if old and old["h"] == h else {"h": h, "len": len(v), "c": encrypt_value(v, ekey)}
+        names[k] = dict(old) if old and old["h"] == h else {"h": h, "len": len(v), "c": encrypt_value(v, ekey)}
+        names[k]["w"] = is_weak_value(v)
     _write_enc(root, names, extra, existing["salt"], ekey)
 
 
@@ -1271,7 +1402,10 @@ def detect(text, vault=None, allow=frozenset(), watch=(), protect=None, rules=()
         seen.add(value)
         found.append((name, value))
 
-    for name, value in (vault or {}).items():
+    if isinstance(vault, VaultIndex):
+        for name, value in vault.find(text):  # by keyed hash: same rules as below, nothing decrypted
+            add(name, value, from_vault=True)
+    for name, value in (vault or {}).items() if isinstance(vault, dict) else ():
         if is_weak_value(value):
             continue  # 'admin', 'grazy', 'app': ordinary words can't be enforced in messages and code
         if len(value) >= 8 and value in text:
@@ -2210,7 +2344,7 @@ def hook_prompt():
     if _starts_with_tag(stripped, BYPASS_TAG):
         return 0
 
-    vault = load_vault(root)
+    vault = vault_index(root)  # raises when the vault can't be opened: the message is then blocked
     findings = detect(prompt, vault, load_allowlist(root), load_watchlist(root), get_protect(root), load_rules(root))
     if findings:
         stored = store_findings(root, findings)
@@ -2248,7 +2382,7 @@ def hook_prompt():
                 "They are now saved only on this computer, in .gatekeeper/vault.json:\n" + summary + "\n\n")
         if action == "auto":
             copied = copy_to_clipboard(rewritten)
-            clean = not detect(rewritten, load_vault(root), load_allowlist(root), load_watchlist(root), get_protect(root), load_rules(root))
+            clean = not detect(rewritten, vault_index(root), load_allowlist(root), load_watchlist(root), get_protect(root), load_rules(root))
             if not copied:
                 sending, why = False, "no clipboard tool found"
             elif not clean:
@@ -2829,7 +2963,12 @@ def hook_tool():
     tool = data.get("tool_name") or ""
     ti = data.get("tool_input") or {}
     rendered = rendered_files(root)
-    vault = load_vault(root)
+    try:
+        vault = vault_index(root)
+    except (VaultCorrupt, KeyError_, OSError) as e:
+        vault = None
+        locked = ("Secrets guard: the vault can't be opened (%s), so stored values can't be checked. Ask the user "
+                  "to run `python3 .gatekeeper/vault.py doctor` in their own terminal." % str(e)[:200])
     if tool in ("Read", "Edit", "Write", "MultiEdit", "NotebookEdit"):
         path = ti.get("file_path") or ti.get("notebook_path") or ""
         writing = tool != "Read"
@@ -2844,6 +2983,8 @@ def hook_tool():
             parts = [ti.get("content"), ti.get("new_string"), ti.get("new_source")]
             parts += [e.get("new_string") for e in (ti.get("edits") or []) if isinstance(e, dict)]
             text = "\n".join(p for p in parts if isinstance(p, str))
+            if text and vault is None:
+                return _deny(locked)
             if text:
                 if re.search(r"GATEKEEPER_(?:TESTING|TEST_CHOICE|KEY_)|(?:^|[\s'\"/])\.gatekeeper/", text):
                     return _deny(USER_ONLY_MSG)
@@ -2858,13 +2999,14 @@ def hook_tool():
             if v and _token_hits_protected(v, cwd, rendered):
                 return _deny(ADVICE)
     elif tool == "Bash":
-        reason = check_command(root, ti.get("command") or "", cwd, rendered, vault)
+        if vault is None and not _helper_call(_strip_prefixes(_raw_tokens(ti.get("command") or ""))):
+            return _deny(locked)
+        reason = check_command(root, ti.get("command") or "", cwd, rendered, vault or VaultIndex(b"", {}))
         if reason:
             return _deny(reason)
     else:
         # Any other tool (MCP tools, WebFetch, agents...): no file path may point at a secret or the guard's
         # own files, and no argument may carry a stored real value.
-        strong = {k: v for k, v in vault.items() if not is_weak_value(v)}
         for sv in _strings_in(ti):
             if len(sv) < 4096 and "\n" not in sv and ("/" in sv or sv.startswith(".")) and " " not in sv.strip():
                 if _token_hits_protected(sv, cwd, rendered):
@@ -2872,8 +3014,11 @@ def hook_tool():
                 if is_guard_config_path(sv, cwd) and re.search(r"(?i)write|edit|save|create|update|put|move|delete",
                                                                tool):
                     return _deny(CONFIG_MSG)
-            if any(len(v) >= 4 and v in sv for v in strong.values()):
-                return _deny_found([(n, v) for n, v in strong.items() if v in sv])
+            if vault is None:
+                return _deny(locked)
+            hits = vault.find(sv, min_len=4, words_below=4)
+            if hits:
+                return _deny_found(hits)
     return 0
 
 
@@ -2907,7 +3052,7 @@ def hook_session():
     else:
         script = "python3 %s" % shlex.quote(me)
     mode = get_mode(root)
-    names = sorted(load_vault(root))
+    names = vault_names(root)
     if mode == "off":
         guard = OFF_CONTEXT
         if data.get("session_id"):
