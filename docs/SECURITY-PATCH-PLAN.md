@@ -131,3 +131,24 @@ claude --plugin-dir .
 - Checkpoint release: `v2.3.0` tag on GitHub. Current main: 2.5.1 (scan/mask skills, status line, `/gatekeeper:status`).
 - Audits: v1 (37 findings) and v2 (38 findings) all fixed; suites ship as `tests/test_audit.py` and `tests/test_audit_v2.py`.
 - The owner tests in VS Code with the Claude Code extension. The custom status line doesn't show in the VS Code panel; `/gatekeeper:status` does.
+
+## Progress log
+
+### Step 0: sandbox conflict confirmed (2026-12-04, Claude Code 2.1.334, macOS)
+
+Scratch project with `vault.json` = `{"X": <dummy>}` and the settings `harden --sandbox --local` writes
+(`sandbox.enabled: true`, `denyRead: ["./.gatekeeper"]`; written from `harden_rules()` because `harden`
+rightly refuses to run from Claude). A headless session (`claude -p`, `sandbox_enabled: true` in its init
+event) ran `python3 .gatekeeper/vault.py run -- "echo {{X}}"`:
+
+```
+Exit code 2
+python3: can't open file '.../.gatekeeper/vault.py': [Errno 1] Operation not permitted
+```
+
+Outside the sandbox the same command prints `{{X}}` (masked) and exits 0. So `harden --sandbox` breaks
+`run`/`envset`/`render` today, which confirms the reason for the patch.
+
+Also seen: the sandboxed Claude offered to retry with the sandbox disabled. Claude Code lets a Bash
+call ask to run unsandboxed (`dangerouslyDisableSandbox`) unless `sandbox.allowUnsandboxedCommands` is
+`false`. `harden --sandbox` doesn't set it yet; step 5 should.
