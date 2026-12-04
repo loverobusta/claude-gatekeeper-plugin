@@ -152,3 +152,34 @@ Outside the sandbox the same command prints `{{X}}` (masked) and exits 0. So `ha
 Also seen: the sandboxed Claude offered to retry with the sandbox disabled. Claude Code lets a Bash
 call ask to run unsandboxed (`dangerouslyDisableSandbox`) unless `sandbox.allowUnsandboxedCommands` is
 `false`. `harden --sandbox` doesn't set it yet; step 5 should.
+
+### Step 0b: what the sandbox allows (same setup, `denyRead: ["./.gatekeeper/vault.json"]`, `allowUnsandboxedCommands: false`)
+
+| Probe from a sandboxed Bash call | Result |
+|---|---|
+| `security find-generic-password -s <probe item> -w` | **value returned**: the Keychain is reachable inside the sandbox |
+| `cat .gatekeeper/vault.json` | Operation not permitted |
+| `cat .gatekeeper/tickets/t.json` (not in denyRead) | **Operation not permitted** |
+| `python3 .gatekeeper/vault.py version` (not in denyRead) | **Operation not permitted** |
+| write `.gatekeeper/probe-w` | Operation not permitted |
+| write `~/.gk-probe-w` | Operation not permitted |
+| `openssl enc -aes-256-cbc -pbkdf2` | works |
+
+Consequences for the design:
+- A master key in the Keychain does not stop a script Claude writes, even with the sandbox on.
+- Claude Code also turns the permission rules `Read(/.gatekeeper/**)` / `Edit(/.gatekeeper/**)` that
+  `harden` writes into sandbox rules, so narrowing `denyRead` alone doesn't let the helper or tickets through.
+- The sandboxed helper can't write in `.gatekeeper/` (or `$HOME`): it can't delete a ticket or add to the vault.
+
+### Decisions after step 0 (agreed with the owner, 2026-12-04)
+
+1. **Master key in a file, not the Keychain**: `~/.gatekeeper/keys/<service>.key` (mode 600, folder 700;
+   service `gatekeeper-dev` in -dev builds). `harden --sandbox` adds it to `denyRead`. Per-vault keys are
+   derived with HMAC from the master key and a random salt stored in `vault.enc.json` (not the project
+   path, so moving the folder doesn't lose the vault).
+2. **The helper runs outside `.gatekeeper/` in the sandbox.** The hook rewrites approved helper calls to
+   run the plugin's own copy of `vault.py`, and tickets live in a private per-user temp folder outside
+   the project. All existing deny rules (`Read/Edit(/.gatekeeper/**)`, `denyRead ./.gatekeeper`) stay.
+3. **`mask` / `import` write a deposit.** The sandboxed helper writes new values to an encrypted one-time
+   deposit beside its ticket; a new PostToolUse hook files them into the vault after the command ran,
+   reusing the existing name when the value is already stored.

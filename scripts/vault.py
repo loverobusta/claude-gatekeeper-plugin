@@ -210,6 +210,84 @@ def _atomic_write(path, text, mode=0o600):
     os.replace(tmp, path)
 
 
+# ---------------------------------------------------------------- master key
+# One random key per user encrypts vault values and keys their hashes. It lives in a file outside every
+# project (~/.gatekeeper/keys/<service>.key, mode 600). Not in the Keychain: a sandboxed script can read
+# the Keychain with `security find-generic-password`, but `harden --sandbox` can make this file
+# unreadable to every command Claude runs. Only Gatekeeper's hooks and the user's own terminal read it.
+
+KEY_DIR = os.path.join("~", VAULT_DIR, "keys")
+
+
+def key_service():
+    """Key name: `gatekeeper` in releases, `gatekeeper-dev` in -dev builds, so a branch build never touches
+    the installed release's key."""
+    s = os.environ.get("GATEKEEPER_KEY_SERVICE") or ""
+    if re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", s) and not s.startswith("."):
+        return s
+    return "gatekeeper-dev" if RELEASE.endswith("-dev") else "gatekeeper"
+
+
+def key_file():
+    test = os.environ.get("GATEKEEPER_KEY_FILE")
+    if test and os.environ.get("GATEKEEPER_TESTING") == "1":
+        return test
+    return os.path.join(os.path.expanduser(KEY_DIR), key_service() + ".key")
+
+
+class KeyError_(Exception):
+    pass
+
+
+def master_key(create=False):
+    """The 32-byte master key, or None if there is none yet (and CREATE is false). A key file that is
+    unreadable or malformed raises KeyError_: never silently replaced, or every stored value would be lost."""
+    p = key_file()
+    try:
+        with open(p) as f:
+            text = f.read().strip()
+    except FileNotFoundError:
+        if not create:
+            return None
+        import secrets
+        os.makedirs(os.path.dirname(p), mode=0o700, exist_ok=True)
+        try:
+            fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            return master_key(create=False)  # another hook made it a moment ago
+        with os.fdopen(fd, "w") as f:
+            f.write(secrets.token_hex(32) + "\n")
+        return master_key(create=False)
+    except OSError as e:
+        raise KeyError_("can't read the key file %s (%s)" % (p, e.strerror or e))
+    if not re.fullmatch(r"[0-9a-f]{64}", text):
+        raise KeyError_("the key file %s is damaged (expected 64 hex characters)" % p)
+    return bytes.fromhex(text)
+
+
+def derive_key(master, purpose, salt):
+    """A separate key per purpose ('enc', 'hash') and per vault (SALT is random, stored in the vault file),
+    so moving or renaming the project folder doesn't lose access."""
+    import hashlib
+    import hmac
+    return hmac.new(master, b"gatekeeper/" + purpose.encode() + b"/" + salt.encode(), hashlib.sha256).digest()
+
+
+def key_status():
+    """(state, detail) for doctor: state is ok, missing, open (readable by others) or error."""
+    p = key_file()
+    try:
+        k = master_key()
+    except KeyError_ as e:
+        return "error", str(e)
+    if k is None:
+        return "missing", "%s (made when the vault is first encrypted)" % p
+    mode = os.stat(p).st_mode & 0o777
+    if mode & 0o077:
+        return "open", "%s is readable by other users (mode %o); run: chmod 600 %s" % (p, mode, p)
+    return "ok", p
+
+
 def load_config(root):
     """Settings. A config.json that can't be parsed is kept as config.json.corrupt-<time> and read as the
     safe default (guard on, ask), never as 'no settings', so it can't switch protection off."""
@@ -1242,7 +1320,7 @@ def copy_to_clipboard(text):
     return False
 
 
-RELEASE = "2.5.1"  # keep equal to .claude-plugin/plugin.json (a test checks it)
+RELEASE = "2.6.0-dev"  # keep equal to .claude-plugin/plugin.json (a test checks it)
 
 
 def _plugin_version():
@@ -1459,6 +1537,11 @@ def cmd_doctor(root):
     except VaultCorrupt:
         vstate = "CORRUPT: not valid JSON. Messages are blocked until you fix or restore it (see vault.json.corrupt-*)"
     print("  vault.json       : %s" % vstate)
+    kstate, kdetail = key_status()
+    print("  master key       : %s" % ({"ok": "ok, ", "missing": "not made yet: ", "open": "WARNING: ",
+                                          "error": "ERROR: "}[kstate] + kdetail))
+    print("  openssl          : %s" % (shutil.which("openssl") or
+                                       "not found: vault values stay unencrypted on disk"))
     if load_config(root).get("_corrupt"):
         print("  config.json      : CORRUPT: using safe defaults (guard on). A copy is in config.json.corrupt-*")
     vault = load_vault(root)
@@ -2395,7 +2478,7 @@ def check_command(root, cmd, cwd, rendered, vault, depth=0):
     """Return a deny reason for a shell command, or None."""
     if depth > 4:
         return ADVICE
-    if re.search(r"GATEKEEPER_(?:TESTING|TEST_CHOICE)", cmd):
+    if re.search(r"GATEKEEPER_(?:TESTING|TEST_CHOICE|KEY_)", cmd):
         return USER_ONLY_MSG
     prev = None
     for seg in split_segments(cmd):
@@ -2515,7 +2598,7 @@ def hook_tool():
             parts += [e.get("new_string") for e in (ti.get("edits") or []) if isinstance(e, dict)]
             text = "\n".join(p for p in parts if isinstance(p, str))
             if text:
-                if re.search(r"GATEKEEPER_(?:TESTING|TEST_CHOICE)|(?:^|[\s'\"/])\.gatekeeper/", text):
+                if re.search(r"GATEKEEPER_(?:TESTING|TEST_CHOICE|KEY_)|(?:^|[\s'\"/])\.gatekeeper/", text):
                     return _deny(USER_ONLY_MSG)
                 found = _tool_findings(root, text, vault, strict_ips=False, file_content=True)
                 if found:
