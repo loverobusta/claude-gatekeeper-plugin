@@ -517,7 +517,7 @@ class Tickets(Base):
         rc, out = self.as_claude("python3 .gatekeeper/vault.py status")
         self.assertEqual(rc, 0, out)
         self.assertIn("Gatekeeper ON", out)
-        self.assertIn("Stored secrets: 5", out)
+        self.assertIn("Stored secrets: 4", out)  # TOKEN, OTHER, DB_HOST, DB_PASSWORD (SAME reused TOKEN)
         self.assertIn("Locked at the system level (Claude Code sandbox): no", out)
         self.assertEqual([f for f in os.listdir(self.proj) if f.startswith(".gatekeeper-deposit-")], [])
 
