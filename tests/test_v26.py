@@ -429,11 +429,30 @@ class Tickets(Base):
 
     def test_refused_without_ticket(self):
         for args in (["run", "--", "echo {{TOKEN}}"], ["envset", "X", "{{TOKEN}}"], ["render", "t", "o"],
-                     ["scan", "."], ["mask", "."], ["status"]):
+                     ["scan", "."], ["mask", "."]):
             rc, out, err = self.cli(args, env=self.agent_env)
             self.assertEqual(rc, 5, args)
             self.assertIn("ticket", err)
             self.assertNotIn(self.tok, out + err)
+        for args in (["status"], ["list"], ["version"]):  # no values: these still run without one
+            self.assertEqual(self.cli(args, env=self.agent_env)[0], 0, args)
+
+    def test_list_doctor_init_through_tickets(self):
+        rc, out = self.as_claude("python3 .gatekeeper/vault.py list")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out.split(), ["{{DB_HOST}}", "{{OTHER}}", "{{TOKEN}}"])
+        hso = self.pre("python3 .gatekeeper/vault.py doctor")
+        path, key, t = self.open_ticket(hso["updatedInput"]["command"])
+        self.assertIn("master key       : ok", t["report"])
+        self.assertNotIn(self.tok, t["report"])
+        self.hook("hook-post", {"tool_name": "Bash", "tool_input": hso["updatedInput"]})
+        rc, out = self.as_claude("python3 .gatekeeper/vault.py doctor")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("vault            : ok, encrypted", out)
+        os.remove(os.path.join(self.proj, ".gatekeeper", "guard-watch.txt"))
+        rc, out = self.as_claude("python3 .gatekeeper/vault.py init")
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(os.path.exists(os.path.join(self.proj, ".gatekeeper", "guard-watch.txt")))
 
     def test_single_use(self):
         hso = self.pre("python3 .gatekeeper/vault.py run -- 'echo {{TOKEN}}'")
@@ -520,6 +539,13 @@ class Tickets(Base):
         self.assertIn("Stored secrets: 4", out)  # TOKEN, OTHER, DB_HOST, DB_PASSWORD (SAME reused TOKEN)
         self.assertIn("Locked at the system level (Claude Code sandbox): no", out)
         self.assertEqual([f for f in os.listdir(self.proj) if f.startswith(".gatekeeper-deposit-")], [])
+
+    def test_enable_applies_before_a_status_in_the_same_command(self):
+        self.cli(["mode", "off"])
+        rc, out = self.as_claude("python3 .gatekeeper/vault.py enable && python3 .gatekeeper/vault.py status")
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("OFF", out)
+        self.assertIn("Gatekeeper ON", out)
 
     def test_compound_with_fallback_paths(self):
         cmd = ("if [ -f .gatekeeper/vault.py ]; then python3 .gatekeeper/vault.py status; "

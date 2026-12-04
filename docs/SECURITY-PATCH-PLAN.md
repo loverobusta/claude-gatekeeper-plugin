@@ -232,3 +232,16 @@ line isn't visible to the hook, so it isn't mirrored: those calls get "ask".
 Version stays `2.6.0-dev` (step 8). README, CHANGELOG (2.6.0, unreleased) and the helper's usage text
 are updated. Left for the owner: test in VS Code with `claude --plugin-dir .`, then set `2.6.0` in
 `plugin.json` and `RELEASE`, date the CHANGELOG entry, merge and release.
+
+### End-to-end test (real `claude -p` sessions, scratch projects, dummy values)
+
+- Locked project (sandbox on): 28 of 28 cases pass. These include run, envset, render, import, scan, mask, status, list, doctor, init and version through tickets; the denials; and the probes. The vault, key and .env are blocked by the OS, pty is blocked, and forged or missing tickets are refused.
+- Unlocked project: all cases pass. A script there can still read the vault and key, and the pty trick works; both are listed under Limits in the README.
+- Permission mirroring, natural-language prompts and slash commands: 14 of 14 pass, with no real value in any transcript.
+- Fixed during the E2E run:
+  - list, doctor, init, version and help now go through tickets (in the sandbox they could not read the vault).
+  - The init deposit set the wrong key.
+  - The skills no longer check whether `.gatekeeper/vault.py` exists (that check is always false in the sandbox).
+  - Unit tests use a temporary ticket dir.
+  - `enable` now takes effect right away, so a `status` in the same command reports ON.
+- Unit suite: 320 tests OK.

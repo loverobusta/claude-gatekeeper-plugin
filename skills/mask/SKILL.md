@@ -6,7 +6,7 @@ argument-hint: "[files or folders]"
 
 The user wants the credentials hard-coded in their files masked. Do it automatically: each value moves into the vault and the file keeps a `{{NAME}}` placeholder. You never see the values; the helper prints names and kinds only. Don't ask the user to run `set` or any other command themselves.
 
-Target: `$ARGUMENTS` if given, else the files the user named, else `.` (the whole project). Use `.gatekeeper/vault.py`, else the `vault.py` path from the Gatekeeper session context, else `${CLAUDE_PLUGIN_ROOT}/scripts/vault.py`.
+Target: `$ARGUMENTS` if given, else the files the user named, else `.` (the whole project). Use `.gatekeeper/vault.py` (don't check whether it exists: the sandbox can hide it while the command still works); if the Gatekeeper session context says it isn't set up here, use the path it gives, else `${CLAUDE_PLUGIN_ROOT}/scripts/vault.py`.
 
 1. **Mask.** Run `python3 .gatekeeper/vault.py mask <target>`. Add `--skip NAME1,NAME2` only if the user asked to leave something out. Don't open the files first: reading them would put the real values into this conversation.
    - If it prints "Nothing to mask", say so in one line and stop.

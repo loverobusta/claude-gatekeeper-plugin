@@ -76,7 +76,7 @@ class Base(unittest.TestCase):
         for k in ("CLAUDE_PROJECT_DIR", "GATEKEEPER_TEST_CHOICE", "GATEKEEPER_RULES"):
             self.env.pop(k, None)
         self.env.update({"GATEKEEPER_TESTING": "1", "GATEKEEPER_NO_DIALOG": "1", "GATEKEEPER_NO_AUTOSEND": "1", "GK_CLIP_FILE": self.clip,
-                         "HOME": self.home, "PATH": FAKE_BIN + os.pathsep + "/usr/bin:/bin:/usr/sbin:/sbin"})
+                         "HOME": self.home, "GATEKEEPER_TICKET_DIR": tempfile.mkdtemp(prefix="gk2-tickets-"), "PATH": FAKE_BIN + os.pathsep + "/usr/bin:/bin:/usr/sbin:/sbin"})
         self.cli(["init"])
         with open(os.path.join(self.proj, ".env"), "w") as f:
             f.write(DUMMY_ENV)

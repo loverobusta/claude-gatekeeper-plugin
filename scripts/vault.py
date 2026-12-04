@@ -3147,11 +3147,15 @@ def hook_session():
         guard = (
             "Secrets guard is ON (mode: %s). Credentials appear only as placeholders: %s. Never ask for or "
             "guess real values. Commands that use them: %s run -- '<cmd with {{NAME}} or $NAME>' (single quotes; output "
-            "comes back masked). Config files: %s render TEMPLATE OUT. Never read .env, .gatekeeper/vault.json "
+            "comes back masked). Config files: %s render TEMPLATE OUT. Never read .env, anything in .gatekeeper/ "
             "or *.revealed.*. Write placeholders everywhere, also in commands for the user: they see real "
             "values on their screen. Work silently: don't mention Gatekeeper, the guard or the vault unless "
             "credentials come up or the user asks. More: the `secrets-guard` skill."
             % (mode, ", ".join("{{%s}}" % n for n in names) or "(none yet)", script, script))
+        if os.path.isdir(d):
+            guard += (" Gatekeeper is set up in this project: run the helper as shown, as a command of its own, "
+                      "without checking first whether the file exists (Claude Code's sandbox may hide .gatekeeper/; "
+                      "the helper still works).")
         if not os.path.isdir(d):
             guard += (" Gatekeeper isn't set up in this project yet (no .gatekeeper/ folder); it's created when the "
                       "user runs /gatekeeper or the guard first catches a credential. Run `%s init` only if you "
@@ -3167,6 +3171,10 @@ def hook_session():
 
 
 def cmd_init(root):
+    if _TICKET is not None:  # sandboxed: the PostToolUse hook does the setup once the command has run
+        deposit("init", True)
+        print("Secrets vault ready in %s (the vault is git-ignored)." % vault_dir(root))
+        return 0
     d = ensure_vault_dir(root)
     me = os.path.abspath(__file__)
     target = os.path.join(d, "vault.py")
@@ -3220,10 +3228,10 @@ def cmd_set(root, name):
 
 
 def cmd_list(root):
-    vault = load_vault(root)
-    if not vault:
+    names = vault_names(root)
+    if not names:
         print("Vault is empty.")
-    for name in sorted(vault):
+    for name in names:
         print("{{%s}}" % name)
     return 0
 
@@ -3777,7 +3785,11 @@ HOOKS = {"hook-session": "hook_session", "hook-prompt": "hook_prompt", "hook-too
 # goes into an encrypted deposit that the PostToolUse hook files once the command has run; that hook also
 # deletes the ticket. A script Claude writes has no ticket and no key.
 
-TICKET_SUBS = ("run", "envset", "render", "import", "mask", "scan", "status", "disable", "enable")
+TICKET_SUBS = ("run", "envset", "render", "import", "mask", "scan", "status", "disable", "enable", "list", "doctor",
+               "init", "version", "help")
+# These use real values: without a ticket they run only from the user's terminal. The others show no values,
+# so they also run without one (outside the sandbox), as before.
+TICKET_REQUIRED = ("run", "envset", "render", "import", "mask", "scan")
 TICKET_TTL = 60
 DEPOSIT_PREFIX = ".gatekeeper-deposit-"
 GK_TICKET_RE = re.compile(r"(?:^|[\s;&|(])GK_TICKET=([0-9a-f]{32}):([0-9a-f]{64})\s")
@@ -3889,6 +3901,14 @@ def issue_ticket(root, sub, hargs, cwd, config):
                 "locked": fully_locked(root),
                 "protect_table": _protect_table(root) if sub == "status" else ""},
     }
+    if sub == "doctor":
+        buf = io.StringIO()
+        old, sys.stdout = sys.stdout, buf
+        try:
+            cmd_doctor(root)
+        finally:
+            sys.stdout = old
+        ticket["report"] = buf.getvalue()
     d = _private_dir(ticket_dir(), 1 if os.environ.get("GATEKEEPER_TICKET_DIR") else 2)
     blob = encrypt_value(json.dumps(ticket), key)
     p = os.path.join(d, tid + ".json")
@@ -4004,11 +4024,11 @@ def deposit(kind, item):
     """Hand something back for the PostToolUse hook to file in .gatekeeper/."""
     global _DEPOSIT
     if _DEPOSIT is None:
-        _DEPOSIT = {"vault_add": {}, "rendered": [], "backups": [], "mode": None}
+        _DEPOSIT = {"vault_add": {}, "rendered": [], "backups": [], "mode": None, "init": False}
     if kind == "vault_add":
         _DEPOSIT["vault_add"].update(item)
-    elif kind == "mode":
-        _DEPOSIT["mode"] = item
+    elif kind in ("mode", "init"):
+        _DEPOSIT[kind] = item
     else:
         _DEPOSIT[kind].append(item)
 
@@ -4032,6 +4052,13 @@ def apply_deposit(root, tid, key):
             dep = json.loads(decrypt_value(f.read().strip(), bytes.fromhex(key)))
     finally:
         os.remove(p)
+    if dep.get("init"):
+        with open(os.devnull, "w") as quiet:
+            old, sys.stdout = sys.stdout, quiet
+            try:
+                cmd_init(root)
+            finally:
+                sys.stdout = old
     adds = {k: str(v) for k, v in (dep.get("vault_add") or {}).items() if NAME_RE.match(k)}
     if adds:
         vault = vault_values(root)
@@ -4175,10 +4202,11 @@ def ticket_rewrite(root, data, cmd, cwd):
         decision = "allow" if _whole_command_allowed(root, cmd) else "ask"
     if decision == "deny":
         return "Secrets guard: your Claude Code permission rules deny this command."
-    config = load_config(root)
     new_cmd = cmd
     for seg, toks, lead, k, sub, hargs in plan:
-        tid, key = issue_ticket(root, sub, hargs, cwd, config)
+        if sub == "enable" and get_mode(root) == "off":
+            set_mode(root, "on")  # switching the guard ON is never risky: do it now, so later calls see it
+        tid, key = issue_ticket(root, sub, hargs, cwd, load_config(root))
         py = toks[lead] if k == lead + 1 else "python3"
         new_seg = " ".join(toks[:lead] + ["GK_TICKET=%s:%s" % (tid, key)] +
                            [shlex.quote(t) for t in [py, me] + toks[k + 1:]])
@@ -4186,7 +4214,10 @@ def ticket_rewrite(root, data, cmd, cwd):
     ti = dict(data.get("tool_input") or {})
     ti["command"] = new_cmd
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": decision,
-                                   "permissionDecisionReason": "Gatekeeper added a one-time ticket for its helper.",
+                                   "permissionDecisionReason": (
+                                       "Gatekeeper checked this call to its helper and gave it a one-time ticket "
+                                       "for the values it uses (the command you approve is the one Claude wrote: "
+                                       "%s)." % cmd.strip()[:300]),
                                    "updatedInput": ti}}
 
 
@@ -4421,7 +4452,7 @@ def _main_cli(cmd, rest):
                       "Gatekeeper's hook adds a fresh ticket to each call." % e, file=sys.stderr)
                 return 5
             os.environ["CLAUDE_PROJECT_DIR"] = _TICKET["root"]
-        elif not _run_by_user(project_root()):
+        elif cmd in TICKET_REQUIRED and not _run_by_user(project_root()):
             print("Gatekeeper: `%s` gets the values it needs from a one-time ticket that Gatekeeper's hook adds "
                   "when Claude runs it; started any other way (a script, a copied command) it refuses. In your "
                   "own terminal it works directly." % cmd, file=sys.stderr)
@@ -4435,6 +4466,9 @@ def _main_cli(cmd, rest):
 def _main_cli_inner(cmd, rest):
     if cmd == "_autosend" and len(rest) == 2:
         return _autosend(rest[0], rest[1])
+    if cmd == "doctor" and _TICKET is not None:
+        sys.stdout.write(_TICKET.get("report") or "")  # made by the hook, which can read what the sandbox hides
+        return 0
     if cmd in ("doctor", "version"):
         return cmd_doctor(project_root()) if cmd == "doctor" else print(VERSION) or 0
     root = project_root()

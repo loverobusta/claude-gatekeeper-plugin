@@ -8,7 +8,7 @@ The user ran `/gatekeeper:scan` to find credentials exposed in the project's ord
 
 Target: `$ARGUMENTS` if given, otherwise `.` (the whole project).
 
-1. Run `python3 .gatekeeper/vault.py scan <target>`. If `.gatekeeper/vault.py` doesn't exist, use the full `vault.py` path from the Gatekeeper session context, or `${CLAUDE_PLUGIN_ROOT}/scripts/vault.py`. Exit code 1 only means something was found.
+1. Run `python3 .gatekeeper/vault.py scan <target>`. If the Gatekeeper session context says it isn't set up here, use the `vault.py` path it gives, or `${CLAUDE_PLUGIN_ROOT}/scripts/vault.py`. Don't check whether `.gatekeeper/vault.py` exists first: Claude Code's sandbox can hide it while the command still works. Exit code 1 only means something was found.
 2. The output lists each file with the KINDS of credentials found (for example `DB_PASSWORD x1, RDS_ENDPOINT x1`). Values are never printed. Don't open the files to look at them: reading them would put the real values into this conversation.
 3. Reply briefly:
    - If nothing was found: "✅ No hard-coded credentials found in <target>." and stop.
