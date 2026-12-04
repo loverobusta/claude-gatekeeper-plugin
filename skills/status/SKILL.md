@@ -10,4 +10,3 @@ The user ran `/gatekeeper:status` to see whether Gatekeeper is protecting this p
 2. Reply in two or three short lines, nothing else:
    - First line, exactly one of: "🔒 **Gatekeeper is ON** for this project (mode: <mode>)." or "🔓 **Gatekeeper is OFF** for this project. Turn it on with /gatekeeper:enable."
    - How many secrets are stored (a number only, never names or values), and which protected categories are on, in a few words.
-   - If the status line isn't installed, add: "For an always-visible indicator, run `python3 .gatekeeper/vault.py statusline install` in your terminal."

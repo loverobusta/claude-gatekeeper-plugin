@@ -126,37 +126,6 @@ class V23(unittest.TestCase):
         self.assertIsNone(self.tool("Bash", {"command": "git add -A"}))
 
 
-    def test_statusline_install_show_and_remove(self):
-        claude = os.path.join(self.home, ".claude")
-        os.makedirs(claude, exist_ok=True)
-        settings = os.path.join(claude, "settings.json")
-        with open(settings, "w") as f:
-            json.dump({"statusLine": {"type": "command", "command": "echo mine"}, "theme": "dark"}, f)
-        self.assertEqual(self.cli(["statusline", "install"], env=self.agent_env)[0], 4)
-        self.assertEqual(self.cli(["statusline", "install"])[0], 0)
-        cfg = json.load(open(settings))
-        self.assertIn("gatekeeper-statusline.py", cfg["statusLine"]["command"])
-        self.assertEqual(cfg["theme"], "dark")
-        script = os.path.join(claude, "gatekeeper-statusline.py")
-
-        def line():
-            p = subprocess.run([sys.executable, script], input=json.dumps({"cwd": self.proj}), capture_output=True,
-                               text=True, env=self.user_env)
-            return p.stdout
-        self.cli(["set", "PW"], stdin="hunter" + "22x")
-        out = line()
-        self.assertIn("mine", out)
-        self.assertIn("Gatekeeper ON", out)
-        self.assertIn("1 secret", out)
-        self.assertNotIn("hunter", out)
-        self.cli(["disable"])
-        self.assertIn("Gatekeeper OFF", line())
-        self.assertIn("Gatekeeper OFF", self.cli(["statusline"])[1])
-        self.assertEqual(self.cli(["statusline", "remove"])[0], 0)
-        self.assertEqual(json.load(open(settings))["statusLine"]["command"], "echo mine")
-        self.assertFalse(os.path.exists(script))
-
-
     def test_existence_checks_on_gatekeeper_folder_allowed(self):
         ok = "if [ -f .gatekeeper/vault.py ]; then python3 .gatekeeper/vault.py status; else ls -d .gatekeeper; fi"
         self.assertIsNone(self.tool("Bash", {"command": ok}))
@@ -172,41 +141,33 @@ class V23(unittest.TestCase):
             f.write(text)
         return fp
 
-    def test_mask_moves_hardcoded_credentials_into_the_vault(self):
+
+    def test_scan_reports_credentials_not_hosts(self):
         pw = "Sup3r" + "S3cret!x9"
-        host = "prod-db.c9xk2.ap-south-1.rds." + "amazonaws.com"
-        src = self._write("src/db.ts", 'const DB_PASSWORD = "%s";\nconst c = new Client({ host: "%s" });\n'
-                                       'const u = process.env.DB_HOST;\n' % (pw, host))
-        self._write("node_modules/x/i.js", 'k = "%s"\n' % ip(78, 23, 42, 3))
-        env = self._write(".env", "A=" + pw + "\n")
-        rc, out, _ = self.cli(["scan", "."])
+        key = "sk_live_" + "51HxQabcdefghijklmnopqrstu"
+        self._write("src/db.ts", 'const DB_PASSWORD = "%s";\nconst host = "%s";\nconst ip = "%s";\n'
+                                 'const k = "%s";\nconst site = "https://api.mycompany.in/v1";\n'
+                                 'const u = process.env.DB_HOST;\n'
+                    % (pw, "prod-db.c9xk2.ap-south-1.rds." + "amazonaws.com", ip(78, 23, 42, 3), key))
+        self._write("docker-compose.yml", "REDIS_HOST: cache.mycompany.in\nDOMAIN=acmecorp.in\n")
+        self._write("node_modules/x/i.js", 'const DB_PASSWORD = "%s";\n' % pw)
+        self._write(".env", "A=" + pw + "\n")
+        rc, out, _ = self.cli(["scan", "."], env=self.agent_env)  # Claude may run it
         self.assertEqual(rc, 1)
-        self.assertIn("src/db.ts", out)
-        self.assertNotIn("node_modules", out)
-        self.assertNotIn(pw, out)
-        rc, out, _ = self.cli(["mask", "--dry-run", "."])
-        self.assertIn("{{DB_PASSWORD}}", out)
-        self.assertNotIn(pw, out)
-        self.assertIn(pw, open(src).read())  # dry run changes nothing
-        rc, out, err = self.cli(["mask", "--skip", "RDS_ENDPOINT", "."], env=self.agent_env)  # Claude may run it
-        self.assertEqual(rc, 0, err)
-        self.assertNotIn(pw, out)
-        text = open(src).read()
-        self.assertNotIn(pw, text)
-        self.assertIn('"{{DB_PASSWORD}}"', text)
-        self.assertIn(host, text)  # skipped
-        self.assertIn("process.env.DB_HOST", text)
-        self.assertEqual(open(env).read(), "A=" + pw + "\n")  # .env never masked
-        rc, out, _ = self.cli(["list"])
-        self.assertIn("DB_PASSWORD", out)
-        # the backup is hidden from Claude, and only the user can undo
-        self.assertEqual(self.tool("Bash", {"command": "cat .gatekeeper/backups/src/*"}), "deny")
-        self.assertEqual(self.cli(["unmask", "src/db.ts"], env=self.agent_env)[0], 4)
-        self.assertEqual(self.cli(["unmask", "src/db.ts"])[0], 0)
-        self.assertIn(pw, open(src).read())
-        self.assertEqual(self.cli(["mask", ".env"])[0], 2)
-        self.assertEqual(self.tool("Bash", {"command": "python3 .gatekeeper/vault.py mask --dry-run ."}), None)
-        self.assertEqual(self.tool("Bash", {"command": "python3 .gatekeeper/vault.py unmask src/db.ts"}), "deny")
+        self.assertIn("src/db.ts: DB_PASSWORD x1, STRIPE_KEY x1", out)
+        for absent in ("docker-compose", "node_modules", ".env", "RDS", "SERVER_IP", "DOMAIN", "ENDPOINT", pw, key):
+            self.assertNotIn(absent, out.split("\n\n")[0], absent)
+        rc, out, _ = self.cli(["scan", "docker-compose.yml"])
+        self.assertEqual(rc, 0)
+        self.assertIn("No credentials", out)
+
+    def test_mask_and_statusline_are_gone(self):
+        self.assertEqual(self.cli(["mask", "."])[0], 2)
+        self.assertEqual(self.cli(["statusline"])[0], 2)
+        self.assertFalse(os.path.exists(os.path.join(REPO, "skills", "mask")))
+        os.makedirs(os.path.join(self.proj, ".gatekeeper", "backups", "src"))
+        bak = os.path.join(self.proj, ".gatekeeper", "backups", "src", "db.ts.1")
+        self.assertEqual(self.tool("Read", {"file_path": bak}), "deny")  # left by older versions
 
 
 if __name__ == "__main__":

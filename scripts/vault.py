@@ -26,12 +26,9 @@ Agent-safe commands (output never contains real values):
   python3 .gatekeeper/vault.py envset KEY VALUE [.env]  set KEY in .env; VALUE may use {{NAME}}
   python3 .gatekeeper/vault.py import FILE            move a dotenv file's values into the
                                                vault and write FILE.template
-  python3 .gatekeeper/vault.py mask [--dry-run] PATH...  move hard-coded credentials in files or
-                                               folders into the vault, leave {{NAME}} placeholders
-  python3 .gatekeeper/vault.py unmask FILE           undo `mask` for FILE (you only)
                                                with placeholders
-  python3 .gatekeeper/vault.py scan FILE|DIR          report secrets found in a file or a whole
-                                               folder (kinds only, values hidden)
+  python3 .gatekeeper/vault.py scan FILE|DIR          report credentials in a file or a whole folder
+                                               (passwords, keys, tokens; names only, values hidden)
 
 Switching the guard (agent-safe, also available as /gatekeeper:disable and /gatekeeper:enable):
   python3 .gatekeeper/vault.py disable                turn Gatekeeper off for this project
@@ -52,11 +49,6 @@ Your organisation's rules (RDS, Redis, ALB, IPs, AWS account IDs, internal domai
   python3 .gatekeeper/vault.py rules check            validate the file(s)
   python3 .gatekeeper/vault.py rules test "TEXT"      see what would be blocked, no side effects
   python3 .gatekeeper/vault.py rules                  show the rules in use
-
-On/off indicator in Claude Code's status line (bottom of the terminal):
-  python3 .gatekeeper/vault.py statusline install    add it (keeps any status line you already have)
-  python3 .gatekeeper/vault.py statusline            show what it says for this project
-  python3 .gatekeeper/vault.py statusline remove     take it out again
 
 Claude Code's own protection for the same files (OS-level backstop):
   python3 .gatekeeper/vault.py harden [--sandbox] [--local] [--dry-run]
@@ -1153,6 +1145,8 @@ def is_protected_path(path, write=False):
             return True  # nothing inside .gatekeeper/ is Claude's to change
         if base in GATEKEEPER_PRIVATE or base.endswith(".revealed.md") or base.startswith("vault.json"):
             return True
+        if "backups" in parts[parts.index(VAULT_DIR) + 1:-1]:
+            return True  # copies of files with real values (kept by older versions)
     if base == RULES_PROJECT_FILE:
         return True
     if fnmatch.fnmatch(base, "*.revealed.*") or base.endswith(".revealed"):
@@ -1242,7 +1236,7 @@ def copy_to_clipboard(text):
     return False
 
 
-RELEASE = "2.5.1"  # keep equal to .claude-plugin/plugin.json (a test checks it)
+RELEASE = "2.6.0"  # keep equal to .claude-plugin/plugin.json (a test checks it)
 
 
 def _plugin_version():
@@ -1996,8 +1990,8 @@ def _deny(reason):
 
 
 USER_ONLY_CLI = {"reveal", "last", "remove", "rules", "allow", "unallow", "protect", "mode", "showreal",
-                 "autoreveal", "disable", "watch", "unwatch", "harden", "statusline", "unmask"}
-AGENT_VAULT_CMDS = {"run", "render", "import", "envset", "mask", "scan", "list", "init", "doctor", "status",
+                 "autoreveal", "disable", "watch", "unwatch", "harden"}
+AGENT_VAULT_CMDS = {"run", "render", "import", "envset", "scan", "list", "init", "doctor", "status",
                     "version", "help", "enable", "-h", "--help"}
 USER_ONLY_CMDS = USER_ONLY_CLI | {"set"}
 SEGMENT_SPLIT = re.compile(r"\|\||&&|[;|&\n]")
@@ -2434,10 +2428,7 @@ def check_command(root, cmd, cwd, rendered, vault, depth=0):
             elif sub == "render" and hargs and _token_hits_protected(hargs[0], cwd, rendered):
                 return ("Secrets guard: `render` takes a TEMPLATE with {{NAME}} placeholders, not a secret file. "
                         "Copying .env or the vault would put every real value in a new file.")
-            elif sub == "mask" and any(_token_hits_protected(a, cwd, rendered) for a in hargs):
-                return ("Secrets guard: `mask` is for files that leaked a value. Masking .env or a rendered file "
-                        "would replace the real values the app needs with placeholders.")
-            for a in hargs if sub not in ("run", "import", "envset", "render", "mask", "scan") else ():
+            for a in hargs if sub not in ("run", "import", "envset", "render", "scan") else ():
                 if _token_hits_protected(a, cwd, rendered):
                     return ADVICE
             prev = raw
@@ -2785,73 +2776,6 @@ def cmd_rules(root, args):
     return 2
 
 
-STATUSLINE_SCRIPT = '#!/usr/bin/env python3\n"""Gatekeeper status line for Claude Code (installed by `vault.py statusline install`).\n\nShows whether Gatekeeper\'s secrets guard is on for the project Claude Code is working in, and how\nmany secrets are stored. It reads only Gatekeeper\'s settings and the NAMES in the vault, never values.\nIf you had a status line before, it runs first and Gatekeeper\'s part is added after it.\n"""\nimport json\nimport os\nimport subprocess\nimport sys\n\nHERE = os.path.dirname(os.path.abspath(__file__))\nSTATE = os.path.join(HERE, "gatekeeper-statusline.json")\nG, R, Y, D, X = "\\033[32m", "\\033[31m", "\\033[33m", "\\033[2m", "\\033[0m"\n\n\ndef find_root(start):\n    cur = os.path.abspath(start or os.getcwd())\n    while True:\n        if os.path.isdir(os.path.join(cur, ".gatekeeper")):\n            return cur\n        parent = os.path.dirname(cur)\n        if parent == cur:\n            return None\n        cur = parent\n\n\ndef load(path):\n    try:\n        with open(path) as f:\n            return json.load(f)\n    except FileNotFoundError:\n        return None\n    except (OSError, ValueError):\n        return "corrupt"\n\n\ndef plugin_enabled(project):\n    """False only when Gatekeeper is switched off in Claude Code\'s own settings."""\n    for path in (os.path.join(project or "", ".claude", "settings.local.json"),\n                 os.path.join(project or "", ".claude", "settings.json"),\n                 os.path.expanduser("~/.claude/settings.json")):\n        cfg = load(path)\n        if isinstance(cfg, dict):\n            for key, val in (cfg.get("enabledPlugins") or {}).items():\n                if key.startswith("gatekeeper@") and val is False:\n                    return False\n            if cfg.get("disableAllHooks") is True:\n                return False\n    return True\n\n\ndef gatekeeper_part(data):\n    ws = data.get("workspace") or {}\n    start = ws.get("current_dir") or data.get("cwd") or ws.get("project_dir")\n    root = find_root(start)\n    if not plugin_enabled(root or ws.get("project_dir") or start):\n        return R + "\\U0001F513 Gatekeeper OFF (plugin disabled)" + X\n    if not root:\n        return G + "\\U0001F512 Gatekeeper on" + X + D + " · not set up here" + X\n    cfg = load(os.path.join(root, ".gatekeeper", "config.json"))\n    if cfg == "corrupt":\n        return Y + "⚠ Gatekeeper on · settings damaged, run vault.py doctor" + X\n    cfg = cfg or {}\n    mode = cfg.get("mode") if cfg.get("mode") in ("ask", "auto", "manual", "off") else \\\n        ("off" if cfg.get("guard") is False else "ask")\n    if mode == "off":\n        return R + "\\U0001F513 Gatekeeper OFF" + X + D + " · /gatekeeper:enable" + X\n    vault = load(os.path.join(root, ".gatekeeper", "vault.json"))\n    if vault == "corrupt":\n        return Y + "⚠ Gatekeeper on · vault damaged, run vault.py doctor" + X\n    n = sum(1 for k in (vault or {}) if k[:1].isupper())\n    extra = "%d secret%s" % (n, "" if n == 1 else "s")\n    return G + "\\U0001F512 Gatekeeper ON" + X + D + " · " + extra + X\n\n\ndef main():\n    raw = sys.stdin.read()\n    try:\n        data = json.loads(raw) if raw.strip() else {}\n    except ValueError:\n        data = {}\n    parts = []\n    state = load(STATE)\n    prev = state.get("previous") if isinstance(state, dict) else None\n    if prev:\n        try:\n            out = subprocess.run(prev, shell=True, input=raw, capture_output=True, text=True, timeout=5).stdout\n            out = out.rstrip("\\n")\n            if out:\n                parts.append(out)\n        except (OSError, subprocess.SubprocessError):\n            pass\n    try:\n        mine = gatekeeper_part(data)\n    except Exception:  # noqa: BLE001 - a status line must never crash\n        mine = Y + "⚠ Gatekeeper status unknown" + X\n    if parts:\n        lines = parts[0].split("\\n")\n        lines[-1] = lines[-1] + D + "  │  " + X + mine\n        print("\\n".join(lines))\n    else:\n        print(mine)\n\n\nif __name__ == "__main__":\n    main()\n'
-STATUSLINE_NAME = "gatekeeper-statusline.py"
-
-
-def cmd_statusline(root, args):
-    """statusline [show|install|remove]: Gatekeeper's on/off indicator in Claude Code's status line."""
-    sub = args[0] if args else "show"
-    claude_dir = os.path.expanduser("~/.claude")
-    script_path = os.path.join(claude_dir, STATUSLINE_NAME)
-    state_path = os.path.join(claude_dir, "gatekeeper-statusline.json")
-    settings_path = os.path.join(claude_dir, "settings.json")
-    command = "python3 " + script_path.replace(os.path.expanduser("~"), "~", 1)
-    if sub == "show":
-        mod = {"__name__": "gk_statusline", "__file__": os.path.join(os.path.expanduser("~/.claude"), STATUSLINE_NAME)}
-        exec(compile(STATUSLINE_SCRIPT, STATUSLINE_NAME, "exec"), mod)
-        print(mod["gatekeeper_part"]({"cwd": root}))
-        return 0
-    try:
-        with open(settings_path) as f:
-            settings = json.load(f)
-    except FileNotFoundError:
-        settings = {}
-    except ValueError:
-        print("%s is not valid JSON; fix it first." % settings_path, file=sys.stderr)
-        return 2
-    current = settings.get("statusLine") or {}
-    ours = STATUSLINE_NAME in (current.get("command") or "")
-    if sub == "install":
-        os.makedirs(claude_dir, exist_ok=True)
-        _atomic_write(script_path, STATUSLINE_SCRIPT, 0o755)
-        if not ours:
-            prev = current.get("command") if current.get("type") == "command" else None
-            _atomic_write(state_path, json.dumps({"previous": prev, "previous_setting": current or None}, indent=2))
-            settings["statusLine"] = {"type": "command", "command": command, "padding": current.get("padding", 0)}
-            _atomic_write(settings_path, json.dumps(settings, indent=2) + "\n", 0o644)
-        print("Gatekeeper status line installed%s." % (
-            " (your existing status line still shows first)" if (current and not ours and current.get("command")) else ""))
-        print("It shows: 🔒 Gatekeeper ON · N secrets, or 🔓 Gatekeeper OFF, at the bottom of Claude Code "
-              "in the terminal. Restart Claude Code to see it.")
-        return 0
-    if sub == "remove":
-        if ours:
-            st = load_json_file(state_path) or {}
-            if st.get("previous_setting"):
-                settings["statusLine"] = st["previous_setting"]
-            else:
-                settings.pop("statusLine", None)
-            _atomic_write(settings_path, json.dumps(settings, indent=2) + "\n", 0o644)
-        for pth in (script_path, state_path):
-            try:
-                os.remove(pth)
-            except OSError:
-                pass
-        print("Gatekeeper status line removed%s." % (" and your previous status line restored" if ours else ""))
-        return 0
-    print("Usage: vault.py statusline [show|install|remove]", file=sys.stderr)
-    return 2
-
-
-def load_json_file(path):
-    try:
-        with open(path) as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return None
-
-
 HARDEN_ENV_NAMES = (".env", ".env.local", ".env.development", ".env.development.local", ".env.production",
                     ".env.production.local", ".env.staging", ".env.test", ".env.test.local")
 
@@ -2991,145 +2915,51 @@ def cmd_import(root, path):
     return 0
 
 
-BACKUP_DIR = "backups"
-
-
-def _text_files(root, paths):
-    """Text files under PATHS (files or folders), skipping dependencies, builds and secret files."""
-    for top in paths:
-        if os.path.isfile(top):
-            yield top
-            continue
-        for d, dirs, files in os.walk(top):
-            dirs[:] = sorted(x for x in dirs if x not in SCAN_SKIP_DIRS)
-            for fn in sorted(files):
-                yield os.path.join(d, fn)
-
-
-def _read_text(path):
-    try:
-        if os.path.getsize(path) > 1_000_000:
-            return None
-        with open(path, encoding="utf-8") as f:
-            return f.read()
-    except (OSError, UnicodeDecodeError):
-        return None
-
-
-def cmd_mask(root, args):
-    """mask [--dry-run] [--skip NAME,...] [--only NAME,...] PATH...
-
-    Find hard-coded credentials in files (the same detection as `scan`), move each value into the vault and
-    replace it in the file with its {{NAME}} placeholder. Values already in the vault are masked too.
-    Prints names and kinds, never values. The original of each changed file is kept in
-    .gatekeeper/backups/ (hidden from Claude); `vault.py unmask FILE` puts it back."""
-    dry = "--dry-run" in args
-    skip, only, paths, k = set(), None, [], 0
-    while k < len(args):
-        a = args[k]
-        if a in ("--skip", "--only") and k + 1 < len(args):
-            names = {n.strip().strip("{}").upper() for n in args[k + 1].split(",") if n.strip()}
-            if a == "--skip":
-                skip |= names
-            else:
-                only = (only or set()) | names
-            k += 2
-            continue
-        if a != "--dry-run":
-            paths.append(a)
-        k += 1
-    if not paths:
-        print("Usage: vault.py mask [--dry-run] [--skip NAME,...] [--only NAME,...] FILE|DIR ...", file=sys.stderr)
-        return 2
-    for pth in paths:
-        if os.path.isfile(pth) and (is_protected_path(pth) or os.path.realpath(pth) in rendered_files(root)):
-            print("Not masking %s: it holds real values on purpose (.env, rendered files). Use `import` for a "
-                  ".env file." % pth, file=sys.stderr)
-            return 2
-    vault = load_vault(root)
-    allow, watch, prot, rules = load_allowlist(root), load_watchlist(root), get_protect(root), load_rules(root)
-    plan, sim_vault = [], dict(vault)
-    for fp in _text_files(root, paths):
-        if is_protected_path(fp) or os.path.realpath(fp) in rendered_files(root):
-            continue
-        text = _read_text(fp)
-        if text is None:
-            continue
-        found = detect(text, sim_vault, allow, watch, prot, rules)
-        found = [(n, v) for n, v in found if not PLACEHOLDER_RE.fullmatch(v)]
-        if not found:
-            continue
-        names = store_findings(root, found, save=False, vault=sim_vault)
-        pairs = []
-        for (n0, v), (name, is_new) in zip(found, names):
-            if name in skip or (only is not None and name not in only):
-                continue
-            pairs.append((name, v, is_new))
-            sim_vault[name] = v
-        if pairs:
-            plan.append((fp, text, pairs))
-    if not plan:
-        print("Nothing to mask: no hard-coded credentials found%s." % (" (after --skip/--only)" if skip or only else ""))
-        return 0
-    total = 0
-    for fp, text, pairs in plan:
-        rel = os.path.relpath(fp, root)
-        new_text = text
-        for name, v, _ in sorted(pairs, key=lambda x: -len(x[1])):
-            new_text = new_text.replace(v, "{{%s}}" % name)
-        count = sum(text.count(v) for _, v, _ in pairs)
-        total += count
-        desc = ", ".join("{{%s}}%s" % (n, " (new)" if new else "") for n, _, new in pairs)
-        print("%s: %s (%d place%s)" % (rel, desc, count, "" if count == 1 else "s"))
-        if dry:
-            continue
-        bdir = os.path.join(ensure_vault_dir(root), BACKUP_DIR, os.path.dirname(rel))
-        os.makedirs(bdir, exist_ok=True)
-        bak = os.path.join(bdir, "%s.%d" % (os.path.basename(rel), int(time.time())))
-        shutil.copy2(fp, bak)
-        os.chmod(bak, 0o600)
-        mode = os.stat(fp).st_mode
-        _atomic_write(fp, new_text, mode & 0o777)
-    if dry:
-        print("\nDry run: nothing changed. %d value(s) in %d file(s) would become placeholders." % (total, len(plan)))
-        return 0
-    new = [(n, v) for _, _, pairs in plan for n, v, is_new in pairs if is_new]
-    if new:
-        merged = load_vault(root)
-        for n, v in new:
-            merged[n] = v
-        save_vault(root, merged)
-    print("\nMasked %d value(s) in %d file(s); %d new secret(s) stored in the vault. Originals are in "
-          ".gatekeeper/backups/ (undo: vault.py unmask FILE)." % (total, len(plan), len(set(new))))
-    print("The code now contains placeholders like {{NAME}}. Make it read the value at runtime instead (for "
-          "example from process.env / os.environ), and put the real value in .env with: "
-          "vault.py envset NAME '{{NAME}}'.")
-    print("If these files were ever committed, the old values are still in git history: rotate those credentials.")
-    return 0
-
-
-def cmd_unmask(root, path):
-    """Put back the newest backup of PATH that `mask` made."""
-    rel = os.path.relpath(os.path.abspath(path), root)
-    bdir = os.path.join(vault_dir(root), BACKUP_DIR, os.path.dirname(rel))
-    cands = sorted(glob.glob(os.path.join(bdir, glob.escape(os.path.basename(rel)) + ".*")),
-                   key=lambda x: int(x.rsplit(".", 1)[1]) if x.rsplit(".", 1)[1].isdigit() else 0)
-    if not cands:
-        print("No backup of %s." % rel, file=sys.stderr)
-        return 1
-    shutil.copy2(cands[-1], path)
-    os.remove(cands[-1])
-    print("Restored %s from its backup (real values are back in the file)." % rel)
-    return 0
-
-
 SCAN_SKIP_DIRS = {".git", "node_modules", "dist", "build", ".next", "out", "coverage", "venv", ".venv",
                   "__pycache__", ".gatekeeper", "vendor", "target", ".turbo", ".cache"}
 
 
+HOSTLIKE = re.compile(r"^(?:[a-z][a-z0-9+.-]*://)?[A-Za-z0-9.-]+\.[A-Za-z]{2,63}(?::\d{1,5})?(?:/[^\s@]*)?$")
+
+
+def _is_hostlike(value):
+    """IPs, domains, hosts and URLs without a password: not credentials, so `scan` leaves them out."""
+    v = value.strip().strip("[]")
+    try:
+        ipaddress.ip_address(v.split("/")[0] if "/" in v and ":" not in v else v)
+        return True
+    except ValueError:
+        pass
+    if re.fullmatch(r"[\d.]+(?::\d+)?", v):
+        return True
+    return bool(HOSTLIKE.match(v)) and "@" not in v
+
+
+def scan_credentials(root, text):
+    """Credentials in TEXT: passwords, API keys, tokens, private keys, connection strings with a password,
+    secret KEY=value pairs, and stored vault values that are credentials. Domains, hosts and IPs are left out."""
+    prot = {k: False for k in PROTECT_KEYS}
+    prot["secrets"] = True
+    vault = {k: v for k, v in load_vault(root).items() if not _is_hostlike(v) and not is_weak_value(v)}
+    found = detect(text, vault, load_allowlist(root), load_watchlist(root), prot, ())
+    return [(n, v) for n, v in found if not _is_hostlike(v) and not PLACEHOLDER_RE.fullmatch(v)]
+
+
+def _scan_report(label, found):
+    kinds = {}
+    for k, _ in found:
+        kinds[k] = kinds.get(k, 0) + 1
+    print("%s: %s" % (label, ", ".join("%s x%d" % kv for kv in sorted(kinds.items()))))
+
+
+SCAN_FOOTER = ("Values are hidden. Claude can read these files (Gatekeeper only blocks secret files such as .env by "
+               "name), so move each credential out of the code: store it with `python3 .gatekeeper/vault.py set NAME` "
+               "(or put it in .env), read it from the environment in the code, and rotate it if the file was ever "
+               "committed or shared.")
+
+
 def cmd_scan_dir(root, top):
-    """Scan every text file under TOP (skipping dependencies, builds and protected files). Kinds only."""
-    args = (load_vault(root), load_allowlist(root), load_watchlist(root), get_protect(root), load_rules(root))
+    """Scan every text file under TOP (skipping dependencies, builds and secret files). Names only."""
     hits = 0
     for d, dirs, files in os.walk(top):
         dirs[:] = sorted(x for x in dirs if x not in SCAN_SKIP_DIRS)
@@ -3144,37 +2974,32 @@ def cmd_scan_dir(root, top):
                     text = f.read()
             except (OSError, UnicodeDecodeError):
                 continue
-            found = detect(text, *args)
+            found = scan_credentials(root, text)
             if found:
                 hits += 1
-                kinds = {}
-                for k, _ in found:
-                    kinds[k] = kinds.get(k, 0) + 1
-                print("%s: %s" % (os.path.relpath(fp, top),
-                                  ", ".join("%s x%d" % kv for kv in sorted(kinds.items()))))
+                _scan_report(os.path.relpath(fp, top), found)
     if not hits:
-        print("No secrets found under %s." % top)
+        print("No credentials found under %s." % top)
         return 0
-    print("\n%d file(s) may hold secrets (values hidden). Claude can read these files: Gatekeeper only blocks "
-          "secret files by name. Review each one; to replace stored values with placeholders run "
-          "`python3 .gatekeeper/vault.py mask FILE`, or move a value into the vault with `set NAME` and use "
-          "{{NAME}} in the file." % hits)
+    print("\n%d file(s) contain credentials. %s" % (hits, SCAN_FOOTER))
     return 1
 
 
 def cmd_scan(root, path):
     if os.path.isdir(path):
         return cmd_scan_dir(root, path)
-    with open(path) as f:
-        text = f.read()
-    findings = detect(text, load_vault(root), load_allowlist(root), load_watchlist(root), get_protect(root), load_rules(root))
-    if not findings:
-        print("No secrets found in %s." % path)
+    if is_protected_path(path):
+        print("%s is a secret file (it's meant to hold real values and Claude can't read it); nothing to scan."
+              % path)
         return 0
-    print("Possible secrets in %s (values hidden):" % path)
-    for kind, value in findings:
-        print("  - %s (%d chars)" % (kind, len(value)))
-    print("Run `python3 .gatekeeper/vault.py import %s` for dotenv files, or move them with `set`." % path)
+    with open(path, encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    found = scan_credentials(root, text)
+    if not found:
+        print("No credentials found in %s." % path)
+        return 0
+    _scan_report(path, found)
+    print("\n" + SCAN_FOOTER)
     return 1
 
 
@@ -3243,7 +3068,6 @@ def _main_cli(cmd, rest):
         return cmd_doctor(project_root()) if cmd == "doctor" else print(VERSION) or 0
     root = project_root()
     read_only = (cmd == "rules" and rest and rest[0] in ("check", "test")) or \
-                (cmd == "statusline" and (not rest or rest[0] == "show")) or \
                 (cmd in ("allow", "protect", "mode", "showreal", "autoreveal") and not rest)
     if cmd in USER_ONLY_CLI and not read_only and not _run_by_user(root):
         if not (cmd == "disable" and load_config(root).get("disable_requested")):
@@ -3354,8 +3178,6 @@ def _main_cli(cmd, rest):
         return cmd_rules(root, rest)
     if cmd == "harden":
         return cmd_harden(root, rest)
-    if cmd == "statusline":
-        return cmd_statusline(root, rest)
     if cmd == "envset" and len(rest) in (2, 3):
         return cmd_envset(root, *rest)
     if cmd == "render" and len(rest) == 2:
@@ -3368,10 +3190,6 @@ def _main_cli(cmd, rest):
         return rc
     if cmd == "import" and len(rest) == 1:
         return cmd_import(root, rest[0])
-    if cmd == "mask" and rest:
-        return cmd_mask(root, rest)
-    if cmd == "unmask" and len(rest) == 1:
-        return cmd_unmask(root, rest[0])
     if cmd == "scan" and len(rest) == 1:
         return cmd_scan(root, rest[0])
     print(__doc__)

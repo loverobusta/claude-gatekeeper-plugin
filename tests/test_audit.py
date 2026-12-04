@@ -752,10 +752,12 @@ class CliTests(ProjectTestCase):
 
     def test_scan_hides_values(self):
         with open(os.path.join(self.proj, "doc.md"), "w") as f:
-            f.write("server 78.23.42.3 and db mydb.abc123xyz.eu-west-1.rds.amazonaws.com\n")
+            f.write("server 78.23.42.3 and db mydb.abc123xyz.eu-west-1.rds.amazonaws.com\nDB_PASSWORD=hunter22x\n")
         rc, out, _ = self.cli(["scan", "doc.md"])
         self.assertEqual(rc, 1)
-        self.assertIn("SERVER_IP", out)
+        self.assertIn("DB_PASSWORD", out)
+        self.assertNotIn("SERVER_IP", out)  # scan reports credentials only, not hosts or IPs
+        self.assertNotIn("hunter22x", out)
         self.assertNotIn("78.23.42.3", out)
         self.assertNotIn("abc123xyz", out)
 
@@ -763,14 +765,6 @@ class CliTests(ProjectTestCase):
         with open(os.path.join(self.proj, "clean.md"), "w") as f:
             f.write("hello world\n")
         self.assertEqual(self.cli(["scan", "clean.md"])[0], 0)
-
-    def test_mask_file_replaces_values(self):
-        self.store("SERVER_IP", "78.23.42.3")
-        p = os.path.join(self.proj, "leak.txt")
-        with open(p, "w") as f:
-            f.write("host=78.23.42.3\n")
-        self.cli(["mask", "leak.txt"])
-        self.assertEqual(open(p).read(), "host={{SERVER_IP}}\n")
 
     def test_envset_writes_without_printing(self):
         self.store("DB_HOST", "dummy-db.cluster0.ab1cd.mongodb.net")

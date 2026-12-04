@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.6.0 (2026-12-04)
+
+- **Removed `/gatekeeper:mask`** and the `vault.py mask` / `unmask` commands. Backups that older versions left in `.gatekeeper/backups/` stay hidden from Claude; delete them when you no longer need them.
+- **Removed the status line indicator** (`vault.py statusline`). `/gatekeeper:status` shows whether the guard is on. If you installed the indicator, remove `statusLine` from `~/.claude/settings.json` (or put back your own) and delete `~/.claude/gatekeeper-statusline.py` and `~/.claude/gatekeeper-statusline.json`.
+- **`/gatekeeper:scan` reports credentials only:** passwords, API keys and tokens, private keys, JWTs, connection strings with a password and secret `KEY=value` lines. Domains, hosts, database endpoints and IP addresses are no longer reported. Values stay hidden. `scan` on a secret file such as `.env` says it's a secret file instead of scanning it.
+
 ## 2.5.1 (2026-12-03)
 
 - `/gatekeeper:mask` masks right away, with no confirmation step and no manual `set` commands; originals stay in `.gatekeeper/backups/` for `unmask`.
