@@ -22,7 +22,9 @@ class V23(unittest.TestCase):
         base = dict(os.environ, HOME=self.home, GATEKEEPER_NO_DIALOG="1", GATEKEEPER_NO_AUTOSEND="1")
         for k in ("CLAUDE_PROJECT_DIR", "GATEKEEPER_TEST_CHOICE", "GATEKEEPER_TESTING"):
             base.pop(k, None)
-        self.user_env = dict(base, GATEKEEPER_TESTING="1")   # stands in for the user's own terminal
+        self.tickets = tempfile.mkdtemp(prefix="gk23-tickets-")
+        self.user_env = dict(base, GATEKEEPER_TESTING="1",   # stands in for the user's own terminal
+                             GATEKEEPER_TICKET_DIR=self.tickets)
         self.agent_env = base                                 # no terminal: how Claude's Bash tool runs
         self.cli(["init"])
 
@@ -37,9 +39,22 @@ class V23(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         return json.loads(out) if out.strip() else None
 
+    def as_claude(self, cmd):
+        """What happens when Claude runs CMD with its Bash tool: PreToolUse hook, the (rewritten) command, then
+        the PostToolUse hook. Returns ("deny", reason) or (exit code, output)."""
+        r = self.hook("hook-tool", {"tool_name": "Bash", "tool_input": {"command": cmd}})
+        hso = (r or {}).get("hookSpecificOutput", {})
+        if hso.get("permissionDecision") == "deny":
+            return "deny", hso.get("permissionDecisionReason")
+        run = hso.get("updatedInput", {}).get("command", cmd)
+        p = subprocess.run(["bash", "-c", run], cwd=self.proj, env=self.user_env, capture_output=True, text=True,
+                           timeout=60)
+        self.hook("hook-post", {"tool_name": "Bash", "tool_input": {"command": run}})
+        return p.returncode, p.stdout + p.stderr
+
     def tool(self, name, ti):
         r = self.hook("hook-tool", {"tool_name": name, "tool_input": ti})
-        return r and r["hookSpecificOutput"]["permissionDecision"]
+        return None if not r or "updatedInput" in r["hookSpecificOutput"] else r["hookSpecificOutput"]["permissionDecision"]
 
     def test_user_only_commands_refuse_without_a_terminal(self):
         for args in (["mode", "off"], ["allow", "acme.in"], ["protect", "ips", "off"], ["last"], ["rules"],
@@ -60,9 +75,11 @@ class V23(unittest.TestCase):
         self.assertNotEqual(cfg.get("mode"), "off")
 
     def test_disable_runs_only_after_users_slash_command(self):
-        self.assertEqual(self.cli(["disable"], env=self.agent_env)[0], 4)
+        self.assertNotEqual(self.cli(["disable"], env=self.agent_env)[0], 0)  # no terminal, no ticket
+        self.assertEqual(self.as_claude("python3 .gatekeeper/vault.py disable")[0], "deny")
         self.hook("hook-prompt", {"prompt": "/gatekeeper:disable"})
-        self.assertEqual(self.cli(["disable"], env=self.agent_env)[0], 0)
+        self.assertEqual(self.as_claude("python3 .gatekeeper/vault.py disable")[0], 0)
+        self.assertEqual(self.cli(["mode"])[1].split(": ")[-1].strip(), "off")
 
     def test_hooks_fail_closed_on_unexpected_errors(self):
         with open(os.path.join(self.proj, ".gatekeeper", "guard-allow.txt"), "wb") as f:
@@ -188,8 +205,8 @@ class V23(unittest.TestCase):
         self.assertIn("{{DB_PASSWORD}}", out)
         self.assertNotIn(pw, out)
         self.assertIn(pw, open(src).read())  # dry run changes nothing
-        rc, out, err = self.cli(["mask", "--skip", "RDS_ENDPOINT", "."], env=self.agent_env)  # Claude may run it
-        self.assertEqual(rc, 0, err)
+        rc, out = self.as_claude("python3 .gatekeeper/vault.py mask --skip RDS_ENDPOINT .")  # Claude may run it
+        self.assertEqual(rc, 0, out)
         self.assertNotIn(pw, out)
         text = open(src).read()
         self.assertNotIn(pw, text)

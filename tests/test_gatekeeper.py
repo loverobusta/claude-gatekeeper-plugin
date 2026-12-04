@@ -65,7 +65,7 @@ class GatekeeperTest(unittest.TestCase):
 
         def dec(tool, ti):
             r = self.hook("hook-tool", {"tool_name": tool, "tool_input": ti})
-            return None if r is None else r["hookSpecificOutput"]["permissionDecision"]
+            return None if r is None or "updatedInput" in r["hookSpecificOutput"] else r["hookSpecificOutput"]["permissionDecision"]
         self.assertEqual(dec("Read", {"file_path": os.path.join(self.proj, ".env")}), "deny")
         self.assertEqual(dec("Read", {"file_path": os.path.join(self.proj, ".gatekeeper/vault.json")}), "deny")
         self.assertIsNone(dec("Read", {"file_path": os.path.join(self.proj, ".env.example")}))
@@ -303,7 +303,8 @@ class GatekeeperTest(unittest.TestCase):
         self.assertEqual(self.run_vault(["envset", "X", "{{NOPE}}"])[0], 2)
         self.assertEqual(self.run_vault(["envset", "X", "y", "../.env"])[0], 2)
         cmd = "python3 .gatekeeper/vault.py envset MONGODB_URI 'mongodb://{{DB_HOST}}:27017/app'"
-        self.assertIsNone(self.hook("hook-tool", {"tool_name": "Bash", "tool_input": {"command": cmd}}))
+        r = self.hook("hook-tool", {"tool_name": "Bash", "tool_input": {"command": cmd}})
+        self.assertIn("GK_TICKET=", r["hookSpecificOutput"]["updatedInput"]["command"])  # allowed, with a ticket
         r = self.hook("hook-tool", {"tool_name": "Bash", "tool_input": {"command": "cat .env"}})
         self.assertEqual(r["hookSpecificOutput"]["permissionDecision"], "deny")
 

@@ -183,3 +183,16 @@ Consequences for the design:
 3. **`mask` / `import` write a deposit.** The sandboxed helper writes new values to an encrypted one-time
    deposit beside its ticket; a new PostToolUse hook files them into the vault after the command ran,
    reusing the existing name when the value is already stored.
+
+### Step 4 probe: `updatedInput` in a real session (Claude Code 2.1.334)
+
+A probe PreToolUse hook rewrote `echo A` to `GK_TICKET=t1 <command>`:
+
+- **Hooks run outside the Bash sandbox** (the hook could write to `$HOME`, which sandboxed commands can't).
+- **Claude sees only its original command**: the `tool_use` block keeps `echo A`; Claude gets the
+  rewritten command's output. So the one-time key never reaches Claude's context unless output prints it.
+- **Permission rules are checked against the rewritten command.** With no `permissionDecision`, the
+  allow rule `Bash(echo A)` no longer matched, so the call needed approval (denied in `-p`). With
+  `"allow"` it ran with no prompt.
+- **PostToolUse gets the rewritten `tool_input`** (with `GK_TICKET`) and the same `tool_use_id`, so it can
+  find the ticket and its deposit afterwards.

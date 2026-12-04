@@ -6,6 +6,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -28,7 +29,9 @@ class Base(unittest.TestCase):
         for k in ("CLAUDE_PROJECT_DIR", "GATEKEEPER_TEST_CHOICE", "GATEKEEPER_TESTING", "GATEKEEPER_KEY_FILE",
                   "GATEKEEPER_KEY_SERVICE"):
             base.pop(k, None)
-        self.user_env = dict(base, GATEKEEPER_TESTING="1", GATEKEEPER_KEY_FILE=self.keyfile)
+        self.tickets = tempfile.mkdtemp(prefix="gk26-tickets-")
+        self.user_env = dict(base, GATEKEEPER_TESTING="1", GATEKEEPER_KEY_FILE=self.keyfile,
+                             GATEKEEPER_TICKET_DIR=self.tickets)
         self.agent_env = base
         self._saved_env = dict(os.environ)
         os.environ.clear()
@@ -52,7 +55,7 @@ class Base(unittest.TestCase):
 
     def tool(self, name, ti):
         r = self.hook("hook-tool", {"tool_name": name, "tool_input": ti})
-        return r and r.get("hookSpecificOutput", {}).get("permissionDecision")
+        return None if not r or "updatedInput" in r.get("hookSpecificOutput", {}) else r["hookSpecificOutput"]["permissionDecision"]
 
 
 class MasterKey(Base):
@@ -348,6 +351,204 @@ class HashChecking(Base):
         self.assertIsNone(self.tool("Bash", {"command": "python3 .gatekeeper/vault.py status"}))
         r = self.hook("hook-prompt", {"prompt": "hello there"})
         self.assertEqual((r or {}).get("decision"), "block")
+
+
+class Tickets(Base):
+    """The helper as Claude runs it: PreToolUse adds a ticket, the command runs, PostToolUse cleans up."""
+
+    def setUp(self):
+        super().setUp()
+        self.gk = load_module()
+        self.tok = pw("tk_", "A1b2C3d4e5")
+        self.other = pw("Zebra", "-Moon-", "77")
+        for k, v in (("TOKEN", self.tok), ("OTHER", self.other), ("DB_HOST", "db.internal" + ".acme-corp.test")):
+            self.assertEqual(self.cli(["set", k], stdin=v)[0], 0)
+
+    def pre(self, cmd, mode=None):
+        payload = {"tool_name": "Bash", "tool_input": {"command": cmd}}
+        if mode:
+            payload["permission_mode"] = mode
+        return (self.hook("hook-tool", payload) or {}).get("hookSpecificOutput", {})
+
+    def as_claude(self, cmd, post=True, env=None):
+        hso = self.pre(cmd)
+        if hso.get("permissionDecision") == "deny":
+            return "deny", hso.get("permissionDecisionReason")
+        run = hso.get("updatedInput", {}).get("command", cmd)
+        p = subprocess.run(["bash", "-c", run], cwd=self.proj, env=env or self.user_env, capture_output=True,
+                           text=True, timeout=60)
+        if post:
+            self.hook("hook-post", {"tool_name": "Bash", "tool_input": {"command": run}})
+        return p.returncode, p.stdout + p.stderr
+
+    def open_ticket(self, run):
+        import re
+        tid, key = re.search(r"GK_TICKET=([0-9a-f]{32}):([0-9a-f]{64})", run).groups()
+        path = os.path.join(self.tickets, tid + ".json")
+        blob = open(path).read()
+        return path, bytes.fromhex(key), json.loads(self.gk.decrypt_value(blob.strip(), bytes.fromhex(key)))
+
+    def test_run_uses_ticket_and_masks_output(self):
+        rc, out = self.as_claude("python3 .gatekeeper/vault.py run -- 'echo {{TOKEN}}'")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out.strip(), "{{TOKEN}}")
+        self.assertEqual(os.listdir(self.tickets), [])  # used and removed
+
+    def test_ticket_holds_only_the_values_used(self):
+        hso = self.pre("python3 .gatekeeper/vault.py run -- 'curl https://{{DB_HOST}}/ -H \"X: $TOKEN\"'")
+        run = hso["updatedInput"]["command"]
+        self.assertTrue(run.startswith("GK_TICKET="))
+        self.assertIn(os.path.join(REPO, "scripts", "vault.py"), run)  # the plugin's copy, not .gatekeeper/
+        path, _, t = self.open_ticket(run)
+        self.assertEqual(sorted(t["values"]), ["DB_HOST", "TOKEN"])
+        raw = open(path).read()
+        for v in (self.tok, self.other):
+            self.assertNotIn(v, raw)
+            self.assertNotIn(v, json.dumps({k: x for k, x in t.items() if k != "values"}))
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+
+    def test_other_values_masked_by_hash(self):
+        import base64
+        with open(os.path.join(self.proj, "out.txt"), "w") as f:
+            f.write("a %s b\n%s\n%s\nshort\n" % (self.other, base64.b64encode(("u:" + self.other).encode()).decode(),
+                                                 self.other[::-1]))
+        rc, out = self.as_claude("python3 .gatekeeper/vault.py run -- 'cat out.txt'")
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn(self.other, out)
+        self.assertNotIn(self.other[::-1], out)
+        self.assertIn("{{OTHER}}", out)
+        self.assertIn("{{OTHER:encoded}}", out)
+        self.assertIn("short", out)
+
+    def test_child_never_sees_the_ticket(self):
+        rc, out = self.as_claude("""python3 .gatekeeper/vault.py run -- 'sh -c "echo [${GK_TICKET}]"'""")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out.strip(), "[]")
+
+    def test_refused_without_ticket(self):
+        for args in (["run", "--", "echo {{TOKEN}}"], ["envset", "X", "{{TOKEN}}"], ["render", "t", "o"],
+                     ["scan", "."], ["mask", "."], ["status"]):
+            rc, out, err = self.cli(args, env=self.agent_env)
+            self.assertEqual(rc, 5, args)
+            self.assertIn("ticket", err)
+            self.assertNotIn(self.tok, out + err)
+
+    def test_single_use(self):
+        hso = self.pre("python3 .gatekeeper/vault.py run -- 'echo {{TOKEN}}'")
+        run = hso["updatedInput"]["command"]
+        first = subprocess.run(["bash", "-c", run], cwd=self.proj, env=self.user_env, capture_output=True, text=True)
+        self.assertEqual(first.returncode, 0)
+        again = subprocess.run(["bash", "-c", run], cwd=self.proj, env=self.user_env, capture_output=True, text=True)
+        self.assertEqual(again.returncode, 5)
+        self.assertIn("used already", again.stderr)
+
+    def test_post_hook_removes_ticket_when_helper_cannot(self):
+        hso = self.pre("python3 .gatekeeper/vault.py run -- 'echo {{TOKEN}}'")
+        run = hso["updatedInput"]["command"]
+        self.assertEqual(len(os.listdir(self.tickets)), 1)
+        self.hook("hook-post", {"tool_name": "Bash", "tool_input": {"command": run}})  # e.g. the call failed
+        self.assertEqual(os.listdir(self.tickets), [])
+
+    def test_expired_ticket_refused(self):
+        hso = self.pre("python3 .gatekeeper/vault.py run -- 'echo {{TOKEN}}'")
+        run = hso["updatedInput"]["command"]
+        path, key, t = self.open_ticket(run)
+        t["exp"] = time.time() - 1
+        with open(path, "w") as f:
+            f.write(self.gk.encrypt_value(json.dumps(t), key))
+        p = subprocess.run(["bash", "-c", run], cwd=self.proj, env=self.user_env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 5)
+        self.assertIn("expired", p.stderr)
+
+    def test_ticket_only_for_its_own_command(self):
+        hso = self.pre("python3 .gatekeeper/vault.py run -- 'echo {{DB_HOST}}'")
+        run = hso["updatedInput"]["command"]
+        forged = run.replace("'echo {{DB_HOST}}'", "'echo {{TOKEN}}'")
+        p = subprocess.run(["bash", "-c", forged], cwd=self.proj, env=self.user_env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 5)
+        self.assertIn("different command", p.stderr)
+        wrong_key = run[:43] + ("0" if run[43] != "0" else "1") + run[44:]
+        p = subprocess.run(["bash", "-c", wrong_key], cwd=self.proj, env=self.user_env, capture_output=True,
+                           text=True)
+        self.assertEqual(p.returncode, 5)
+
+    def test_envset_render_import_scan_status_through_tickets(self):
+        with open(os.path.join(self.proj, ".env"), "w") as f:
+            f.write("PORT=5000\n")
+        rc, out = self.as_claude("python3 .gatekeeper/vault.py envset API_URL 'https://{{DB_HOST}}/v1'")
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("acme-corp", out)
+        self.assertEqual(open(os.path.join(self.proj, ".env")).read(),
+                         "PORT=5000\nAPI_URL=https://db.internal.acme-corp.test/v1\n")
+        with open(os.path.join(self.proj, "app.tpl"), "w") as f:
+            f.write("token={{TOKEN}}\n")
+        rc, out = self.as_claude("python3 .gatekeeper/vault.py render app.tpl app.conf")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(open(os.path.join(self.proj, "app.conf")).read(), "token=%s\n" % self.tok)
+        self.assertEqual(self.tool("Read", {"file_path": os.path.join(self.proj, "app.conf")}), "deny")
+        new_pw = pw("Fresh", "-Pass-", "991")
+        with open(os.path.join(self.proj, ".env.local"), "w") as f:
+            f.write("DB_PASSWORD=%s\nSAME=%s\n" % (new_pw, self.tok))
+        rc, out = self.as_claude("python3 .gatekeeper/vault.py import .env.local")
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn(new_pw, out)
+        self.assertIn("{{TOKEN}}", open(os.path.join(self.proj, ".env.local.template")).read())  # reused name
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from gkvault import read_vault
+        self.assertEqual(read_vault(self.proj, self.user_env)["DB_PASSWORD"], new_pw)
+        rc, out = self.as_claude("python3 .gatekeeper/vault.py scan .env.local")
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn(new_pw, out)
+        rc, out = self.as_claude("python3 .gatekeeper/vault.py status")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Gatekeeper ON", out)
+        self.assertEqual([f for f in os.listdir(self.proj) if f.startswith(".gatekeeper-deposit-")], [])
+
+    def test_compound_with_fallback_paths(self):
+        cmd = ("if [ -f .gatekeeper/vault.py ]; then python3 .gatekeeper/vault.py status; "
+               "else python3 %s status; fi" % VAULT)
+        hso = self.pre(cmd)
+        self.assertEqual(hso["updatedInput"]["command"].count("GK_TICKET="), 2)
+        self.assertEqual(hso["permissionDecision"], "ask")
+        self.hook("hook-post", {"tool_name": "Bash", "tool_input": {"command": hso["updatedInput"]["command"]}})
+        rc, out = self.as_claude(cmd)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(os.listdir(self.tickets), [])
+
+    def test_shell_expansion_outside_single_quotes_refused(self):
+        for cmd in ('python3 .gatekeeper/vault.py run -- "curl -H X:$TOKEN x"',
+                    "python3 .gatekeeper/vault.py run -- echo `id`"):
+            self.assertEqual(self.as_claude(cmd)[0], "deny", cmd)
+
+    def test_permission_mirrors_the_users_rules(self):
+        cmd = "python3 .gatekeeper/vault.py run -- 'echo {{TOKEN}}'"
+        self.assertEqual(self.pre(cmd)["permissionDecision"], "ask")
+        self.assertEqual(self.pre(cmd, mode="bypassPermissions")["permissionDecision"], "allow")
+        sp = os.path.join(self.proj, ".claude", "settings.local.json")
+        os.makedirs(os.path.dirname(sp), exist_ok=True)
+
+        def rules(**kw):
+            with open(sp, "w") as f:
+                json.dump({"permissions": kw}, f)
+        rules(allow=["Bash(python3 .gatekeeper/vault.py run:*)"])
+        self.assertEqual(self.pre(cmd)["permissionDecision"], "allow")
+        self.assertEqual(self.pre("python3 .gatekeeper/vault.py status")["permissionDecision"], "ask")
+        rules(allow=["Bash(python3 .gatekeeper/vault.py run *)"])
+        self.assertEqual(self.pre(cmd)["permissionDecision"], "allow")
+        rules(allow=["Bash(python3 .gatekeeper/vault.py run:*)"], ask=["Bash(python3 .gatekeeper/vault.py run:*)"])
+        self.assertEqual(self.pre(cmd)["permissionDecision"], "ask")
+        rules(allow=["Bash"], deny=["Bash(python3 .gatekeeper/vault.py run:*)"])
+        self.assertEqual(self.pre(cmd, mode="bypassPermissions")["permissionDecision"], "deny")
+        rules(allow=["Bash(python3 .gatekeeper/vault.py run:*)"])
+        self.assertEqual(self.pre("echo hi; " + cmd)["permissionDecision"], "ask")  # compound: not the rule
+        rules(allow=["Bash(python3 .gatekeeper/vault.pyx:*)"])
+        self.assertEqual(self.pre(cmd)["permissionDecision"], "ask")
+
+    def test_unsafe_ticket_folder_fails_closed(self):
+        os.chmod(self.tickets, 0o755)
+        hso = self.pre("python3 .gatekeeper/vault.py run -- 'echo {{TOKEN}}'")
+        self.assertEqual(hso["permissionDecision"], "deny")
+        self.assertIn("private", hso["permissionDecisionReason"])
 
 
 if __name__ == "__main__":

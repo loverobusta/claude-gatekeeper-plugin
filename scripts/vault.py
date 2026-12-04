@@ -21,7 +21,7 @@ User commands (run these in your own terminal):
                                                FILE.revealed.<ext> for you to open
 
 Agent-safe commands (output never contains real values):
-  python3 .gatekeeper/vault.py run -- "<command using {{NAME}} or $NAME>"
+  python3 .gatekeeper/vault.py run -- '<command using {{NAME}} or $NAME>'  (single quotes)
   python3 .gatekeeper/vault.py render TEMPLATE OUT    fill {{NAME}} placeholders into OUT
   python3 .gatekeeper/vault.py envset KEY VALUE [.env]  set KEY in .env; VALUE may use {{NAME}}
   python3 .gatekeeper/vault.py import FILE            move a dotenv file's values into the
@@ -122,6 +122,8 @@ def vault_dir(root):
 
 def ensure_vault_dir(root):
     d = vault_dir(root)
+    if _TICKET is not None:
+        return d  # the sandboxed helper writes nothing in .gatekeeper/
     os.makedirs(d, exist_ok=True)
     gi = os.path.join(d, ".gitignore")
     if not os.path.exists(gi):
@@ -174,7 +176,10 @@ def _read_vault_raw(root):
 
 def load_vault(root):
     """Real values by name. Empty when the vault can't be read; callers that must fail closed use
-    vault_values() instead and handle VaultCorrupt."""
+    vault_values() instead and handle VaultCorrupt. In the helper with a ticket: only the values that
+    command uses."""
+    if _TICKET is not None:
+        return dict(_TICKET["values"])
     try:
         return vault_values(root)
     except (VaultCorrupt, OSError, KeyError_):
@@ -275,6 +280,8 @@ def _check_key(data, ekey, p):
 def vault_values(root):
     """All real values by name, decrypted and checked against their hashes. Raises VaultCorrupt or KeyError_:
     a vault that can't be opened is never read as empty by code that writes it."""
+    if _TICKET is not None:
+        return dict(_TICKET["values"])
     migrate_vault(root)
     data = _read_vault_enc(root)
     if data is None:
@@ -302,6 +309,8 @@ def vault_meta(root):
 
 def vault_names(root):
     """Stored names without opening any value (no key needed)."""
+    if _TICKET is not None:
+        return sorted(_TICKET["names"])
     try:
         data = _read_vault_enc(root)
         if data is None:
@@ -413,6 +422,8 @@ class VaultIndex:
 
 def vault_index(root):
     """VaultIndex for the project's vault. Raises VaultCorrupt or KeyError_ when it can't be opened."""
+    if _TICKET is not None:
+        return ticket_index()
     migrate_vault(root)
     data = _read_vault_enc(root)
     if data is None:
@@ -520,6 +531,9 @@ def save_vault(root, data):
     """Write the vault: DATA holds every UPPER_CASE name. Keys we don't manage (lowercase ones written by hand)
     are kept, and a vault that can't be parsed or opened is never overwritten: it's kept as <file>.corrupt-<time>
     and saving stops."""
+    if _TICKET is not None:  # the helper with a ticket: new names go back through the deposit
+        deposit("vault_add", {k: str(v) for k, v in data.items() if NAME_RE.match(k) and k not in _TICKET["index"]})
+        return
     d = ensure_vault_dir(root)
     legacy = os.path.join(d, VAULT_FILE)
     try:
@@ -665,6 +679,9 @@ def key_status():
 def load_config(root):
     """Settings. A config.json that can't be parsed is kept as config.json.corrupt-<time> and read as the
     safe default (guard on, ask), never as 'no settings', so it can't switch protection off."""
+    if _TICKET is not None:
+        c = _TICKET["ctx"]
+        return {"mode": c["mode"], "protect": c["protect"], "disable_requested": c["disable_ok"]}
     p = os.path.join(vault_dir(root), CONFIG_FILE)
     try:
         with open(p) as f:
@@ -684,6 +701,8 @@ def load_config(root):
 
 
 def load_allowlist(root):
+    if _TICKET is not None:
+        return set(_TICKET["ctx"]["allow"])
     p = os.path.join(vault_dir(root), ALLOW_FILE)
     try:
         with open(p) as f:
@@ -1059,6 +1078,8 @@ HOST_KINDS = ("SERVER_IP", "PRIVATE_IP", "DB_HOST", "RDS_ENDPOINT", "SERVER_HOST
 
 
 def load_watchlist(root):
+    if _TICKET is not None:
+        return list(_TICKET["ctx"]["watch"])
     p = os.path.join(vault_dir(root), "guard-watch.txt")
     try:
         with open(p) as f:
@@ -1185,6 +1206,8 @@ def parse_rules(root):
 
 
 def load_rules(root):
+    if _TICKET is not None:
+        return [tuple(r) for r in _TICKET["ctx"]["rules"]]
     return parse_rules(root)[0]
 
 
@@ -1560,15 +1583,17 @@ def store_findings(root, findings, save=True, vault=None):
     vault = dict(load_vault(root) if vault is None else vault)
     by_value = {v: k for k, v in vault.items()}
     out = []
+    taken = set(_TICKET["index"]) if _TICKET is not None else set()
     for name, value in findings:
-        if value in by_value:
-            out.append((by_value[value], False))
+        known = by_value.get(value) or ticket_known_name(value)
+        if known:
+            out.append((known, False))
             continue
         base = re.sub(r"[^A-Z0-9_]", "_", name.upper()) or "SECRET"
         if not base[0].isalpha():
             base = "S_" + base
         final, i = base, 2
-        while final in vault:
+        while final in vault or final in taken:
             final = "%s_%d" % (base, i)
             i += 1
         vault[final] = value
@@ -1660,6 +1685,9 @@ def get_mode(root):
 
 def set_mode(root, mode):
     """Set the guard mode. "on" restores the mode used before the guard was switched off."""
+    if _TICKET is not None:
+        deposit("mode", "off" if mode == "off" else "on")
+        return
     d = ensure_vault_dir(root)
     cfg = load_config(root)
     if mode == "on":
@@ -1726,6 +1754,8 @@ ALL_TERMINALS = sorted({n for names in TERMINAL_APPS.values() for n in names} |
 
 def guard_log(root, event, **fields):
     """Append one line to .gatekeeper/guard.log (never contains secret values)."""
+    if _TICKET is not None:
+        return
     try:
         import time
         d = vault_dir(root)
@@ -2610,6 +2640,8 @@ RENDERED_FILE = "rendered.txt"
 def rendered_files(root):
     """Files `render` wrote real values into. Kept in their own file (one path per line, append-only), so
     a damaged config.json can't make them readable again. Older versions kept them in config.json."""
+    if _TICKET is not None:
+        return set(_TICKET["ctx"]["rendered"])
     out = set(load_config(root).get("rendered_files") or [])
     try:
         with open(os.path.join(vault_dir(root), RENDERED_FILE)) as f:
@@ -2620,6 +2652,9 @@ def rendered_files(root):
 
 
 def _remember_rendered(root, out):
+    if _TICKET is not None:
+        deposit("rendered", out)
+        return
     d = ensure_vault_dir(root)
     path = os.path.realpath(out)
     if path in rendered_files(root):
@@ -2957,10 +2992,13 @@ def hook_tool():
     except ValueError:
         return 0
     root = project_root(data.get("cwd"))
-    if get_mode(root) == "off":
-        return 0
     cwd = data.get("cwd") or root
     tool = data.get("tool_name") or ""
+    gc_tickets(root)
+    if get_mode(root) == "off":
+        if tool == "Bash":
+            return _ticket_or_deny(root, data, ti_cmd(data), cwd)
+        return 0
     ti = data.get("tool_input") or {}
     rendered = rendered_files(root)
     try:
@@ -3004,6 +3042,7 @@ def hook_tool():
         reason = check_command(root, ti.get("command") or "", cwd, rendered, vault or VaultIndex(b"", {}))
         if reason:
             return _deny(reason)
+        return _ticket_or_deny(root, data, ti.get("command") or "", cwd)
     else:
         # Any other tool (MCP tools, WebFetch, agents...): no file path may point at a secret or the guard's
         # own files, and no argument may carry a stored real value.
@@ -3019,6 +3058,19 @@ def hook_tool():
             hits = vault.find(sv, min_len=4, words_below=4)
             if hits:
                 return _deny_found(hits)
+    return 0
+
+
+def ti_cmd(data):
+    return (data.get("tool_input") or {}).get("command") or ""
+
+
+def _ticket_or_deny(root, data, cmd, cwd):
+    r = ticket_rewrite(root, data, cmd, cwd)
+    if isinstance(r, str):
+        return _deny(r)
+    if r:
+        _emit(r)
     return 0
 
 
@@ -3060,7 +3112,7 @@ def hook_session():
     else:
         guard = (
             "Secrets guard is ON (mode: %s). Credentials appear only as placeholders: %s. Never ask for or "
-            "guess real values. Commands that use them: %s run -- \"<cmd with {{NAME}} or $NAME>\" (output "
+            "guess real values. Commands that use them: %s run -- '<cmd with {{NAME}} or $NAME>' (single quotes; output "
             "comes back masked). Config files: %s render TEMPLATE OUT. Never read .env, .gatekeeper/vault.json "
             "or *.revealed.*. Write placeholders everywhere, also in commands for the user: they see real "
             "values on their screen. Work silently: don't mention Gatekeeper, the guard or the vault unless "
@@ -3152,7 +3204,7 @@ def cmd_run(root, argv):
     if argv and argv[0] == "--":
         argv = argv[1:]
     if not argv:
-        print('Usage: vault.py run -- "<command>"', file=sys.stderr)
+        print("Usage: vault.py run -- '<command>'", file=sys.stderr)
         return 2
     vault = load_vault(root)
     command = " ".join(argv)
@@ -3165,14 +3217,15 @@ def cmd_run(root, argv):
     # Only the secrets this command names ({{NAME}}, $NAME or ${NAME}) are exported, so `printenv` or a
     # script can't dump the rest of the vault.
     used = set(PLACEHOLDER_RE.findall(command)) | set(re.findall(r"\$\{?([A-Z][A-Z0-9_]*)\}?", command))
+    stored = set(_TICKET["names"]) if _TICKET is not None else set(vault)
     for k in list(env):
-        if k in vault:
+        if k in stored or k.startswith("GK_TICKET"):
             env.pop(k)
     env.update({k: v for k, v in vault.items() if k in used})
     proc = subprocess.run(real, shell=True, cwd=os.getcwd(), env=env,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     out = proc.stdout.decode("utf-8", errors="replace")
-    sys.stdout.write(mask_decoded(mask(out, vault, encoded=True), vault))
+    sys.stdout.write(ticket_mask(out) if _TICKET is not None else mask_decoded(mask(out, vault, encoded=True), vault))
     if out and not out.endswith("\n"):
         sys.stdout.write("\n")
     return proc.returncode
@@ -3404,7 +3457,7 @@ def cmd_envset(root, key, value, fname=".env"):
         return 2
     path = os.path.join(root, base)
     try:
-        with open(path) as f:
+        with _open_text(path) as f:
             lines = f.read().split("\n")
     except OSError:
         lines = []
@@ -3433,7 +3486,7 @@ def cmd_import(root, path):
     vault = load_vault(root)
     by_value = {v: k for k, v in vault.items()}
     out_lines, names = [], []
-    with open(path) as f:
+    with _open_text(path) as f:
         for line in f:
             m = re.match(r"^(\s*(?:export\s+)?)([A-Za-z_][A-Za-z0-9_]*)(\s*=\s*)(.*)$", line.rstrip("\n"))
             if (not m or not m.group(4).strip() or _is_placeholder(_clean_value(m.group(4)))
@@ -3442,10 +3495,10 @@ def cmd_import(root, path):
                 out_lines.append(line.rstrip("\n"))
                 continue
             key, value = m.group(2).upper(), _clean_value(m.group(4))
-            name = by_value.get(value)
+            name = by_value.get(value) or ticket_known_name(value)
             if not name:
                 name, i = key, 2
-                while name in vault and vault[name] != value:
+                while (name in vault and vault[name] != value) or (_TICKET is not None and name in _TICKET["index"]):
                     name = "%s_%d" % (key, i)
                     i += 1
                 vault[name] = value
@@ -3558,11 +3611,14 @@ def cmd_mask(root, args):
         print("%s: %s (%d place%s)" % (rel, desc, count, "" if count == 1 else "s"))
         if dry:
             continue
-        bdir = os.path.join(ensure_vault_dir(root), BACKUP_DIR, os.path.dirname(rel))
-        os.makedirs(bdir, exist_ok=True)
-        bak = os.path.join(bdir, "%s.%d" % (os.path.basename(rel), int(time.time())))
-        shutil.copy2(fp, bak)
-        os.chmod(bak, 0o600)
+        if _TICKET is not None:
+            deposit("backups", [rel, text, 0o600])
+        else:
+            bdir = os.path.join(ensure_vault_dir(root), BACKUP_DIR, os.path.dirname(rel))
+            os.makedirs(bdir, exist_ok=True)
+            bak = os.path.join(bdir, "%s.%d" % (os.path.basename(rel), int(time.time())))
+            shutil.copy2(fp, bak)
+            os.chmod(bak, 0o600)
         mode = os.stat(fp).st_mode
         _atomic_write(fp, new_text, mode & 0o777)
     if dry:
@@ -3637,10 +3693,20 @@ def cmd_scan_dir(root, top):
     return 1
 
 
+def _open_text(path):
+    """open(PATH), or in the helper with a ticket, the copy of a protected file the hook put in the ticket
+    (the sandbox hides .env and the like from the helper)."""
+    if _TICKET is not None:
+        real = os.path.realpath(path)
+        if real in _TICKET["files"]:
+            return io.StringIO(_TICKET["files"][real])
+    return open(path)
+
+
 def cmd_scan(root, path):
     if os.path.isdir(path):
         return cmd_scan_dir(root, path)
-    with open(path) as f:
+    with _open_text(path) as f:
         text = f.read()
     findings = detect(text, load_vault(root), load_allowlist(root), load_watchlist(root), get_protect(root), load_rules(root))
     if not findings:
@@ -3654,7 +3720,466 @@ def cmd_scan(root, path):
 
 
 HOOKS = {"hook-session": "hook_session", "hook-prompt": "hook_prompt", "hook-tool": "hook_tool",
-         "hook-stop": "hook_stop", "hook-display": "hook_display"}
+         "hook-stop": "hook_stop", "hook-display": "hook_display", "hook-post": "hook_post"}
+
+
+# ---------------------------------------------------------------- one-time tickets
+# Claude's calls to the helper (run, envset, render, import, mask, scan, status, disable, enable) never read
+# the vault themselves. Gatekeeper's PreToolUse hook (started by Claude Code, outside the Bash sandbox)
+# checks the call, writes a ticket with just what that one command needs, encrypted with a fresh key, and
+# rewrites the command to `GK_TICKET=<id>:<key> python3 <plugin>/scripts/vault.py ...`. Claude never sees
+# the rewritten command. The helper reads the ticket, checks it was made for exactly these arguments and
+# hasn't expired, and works from it. Anything it would write in .gatekeeper/ (new values, backups, settings)
+# goes into an encrypted deposit that the PostToolUse hook files once the command has run; that hook also
+# deletes the ticket. A script Claude writes has no ticket and no key.
+
+TICKET_SUBS = ("run", "envset", "render", "import", "mask", "scan", "status", "disable", "enable")
+TICKET_TTL = 60
+DEPOSIT_PREFIX = ".gatekeeper-deposit-"
+GK_TICKET_RE = re.compile(r"(?:^|[\s;&|(])GK_TICKET=([0-9a-f]{32}):([0-9a-f]{64})\s")
+_TICKET = None      # in the helper: the ticket it was started with
+_DEPOSIT = None     # in the helper: what to hand back to the PostToolUse hook
+
+
+def ticket_dir():
+    t = os.environ.get("GATEKEEPER_TICKET_DIR")
+    if t and os.environ.get("GATEKEEPER_TESTING") == "1":
+        return t
+    return os.path.join("/tmp", "gatekeeper-%d" % os.getuid(), "tickets")
+
+
+def _private_dir(path, levels=2):
+    """Make PATH (and its parent, for the shared /tmp location) a folder only this user can open."""
+    dirs = [os.path.dirname(path), path] if levels == 2 else [path]
+    for d in dirs:
+        try:
+            os.mkdir(d, 0o700)
+        except FileExistsError:
+            pass
+        st = os.lstat(d)
+        if not os.path.isdir(d) or os.path.islink(d) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+            raise OSError("the ticket folder %s isn't private to you; remove it and try again" % d)
+    return path
+
+
+def _ticket_args_hash(argv):
+    import hashlib
+    return hashlib.sha256(json.dumps(list(argv)).encode()).hexdigest()
+
+
+def _ticket_values_needed(sub, hargs, cwd, vault_names_):
+    names = set()
+    if sub == "run":
+        inner = " ".join(hargs[1:] if hargs[:1] == ["--"] else hargs)
+        names = set(PLACEHOLDER_RE.findall(inner)) | set(re.findall(r"\$\{?([A-Z][A-Z0-9_]*)\}?", inner))
+    elif sub == "envset" and len(hargs) >= 2:
+        names = set(PLACEHOLDER_RE.findall(hargs[1]))
+    elif sub == "render" and hargs:
+        try:
+            with open(os.path.join(cwd, hargs[0])) as f:
+                names = set(PLACEHOLDER_RE.findall(f.read()))
+        except (OSError, UnicodeDecodeError):
+            names = set()
+    return sorted(n for n in names if n in vault_names_)
+
+
+def _ticket_files(sub, hargs, cwd, root):
+    """Contents of protected files the helper must read but the sandbox hides from it (.env for import,
+    scan and envset)."""
+    paths = []
+    if sub in ("import", "scan") and len(hargs) == 1:
+        paths.append(hargs[0])
+    elif sub == "envset" and len(hargs) in (2, 3):
+        paths.append(hargs[2] if len(hargs) == 3 else ".env")
+    out = {}
+    for p in paths:
+        full = os.path.realpath(os.path.join(cwd, p if sub != "envset" else os.path.join(root, os.path.basename(p))))
+        if os.path.isfile(full) and is_protected_path(full) and os.path.getsize(full) < 2_000_000:
+            try:
+                with open(full) as f:
+                    out[full] = f.read()
+            except (OSError, UnicodeDecodeError):
+                pass
+    return out
+
+
+def _forms_for_masking(values, mhk):
+    """[(name, hash, len)] for every form `run` masks in output: the value (3+ chars), its encoded forms and
+    the value backwards (4+ chars), hashed with the ticket's one-time hash key."""
+    out = []
+    for name, v in values.items():
+        if len(v) < 3:
+            continue
+        forms = set(_encoded_forms(v)) | {v[::-1]} if len(v) >= 4 else {v}
+        for f in forms:
+            if len(f) >= 3:
+                out.append((name, value_hash(f, mhk), len(f)))
+    return out
+
+
+def issue_ticket(root, sub, hargs, cwd, config):
+    """Write the ticket for one helper call; returns (id, one-time key hex)."""
+    import secrets
+    vals_all = {}
+    names = vault_names(root)
+    need = _ticket_values_needed(sub, hargs, cwd, set(names))
+    if sub in ("run", "mask", "scan", "import") and names:
+        vals_all = vault_values(root)  # in the hook only: hashed below with a one-time key
+    elif need:
+        vals_all = vault_values(root)
+    mhk = secrets.token_bytes(32)
+    tid, key = secrets.token_hex(16), secrets.token_bytes(32)
+    ticket = {
+        "v": 1, "sub": sub, "args": _ticket_args_hash([sub] + list(hargs)), "exp": time.time() + TICKET_TTL,
+        "root": os.path.realpath(root), "id": tid,
+        "values": {n: vals_all[n] for n in need if n in vals_all},
+        "mhk": mhk.hex(),
+        "index": {n: [value_hash(v, mhk), len(v), is_weak_value(v)] for n, v in vals_all.items()},
+        "names": names,
+        "forms": _forms_for_masking(vals_all, mhk) if sub == "run" else [],
+        "files": _ticket_files(sub, hargs, cwd, root),
+        "ctx": {"allow": sorted(load_allowlist(root)), "watch": list(load_watchlist(root)),
+                "protect": get_protect(root), "rules": [list(r) for r in load_rules(root)],
+                "rendered": sorted(rendered_files(root)), "mode": get_mode(root),
+                "disable_ok": bool(config.get("disable_requested")),
+                "protect_table": _protect_table(root) if sub == "status" else ""},
+    }
+    d = _private_dir(ticket_dir(), 1 if os.environ.get("GATEKEEPER_TICKET_DIR") else 2)
+    blob = encrypt_value(json.dumps(ticket), key)
+    p = os.path.join(d, tid + ".json")
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(blob)
+    return tid, key.hex()
+
+
+def gc_tickets(root=None):
+    """Remove tickets and deposits left behind (the command never ran, or crashed)."""
+    now = time.time()
+    try:
+        d = ticket_dir()
+        for f in os.listdir(d):
+            p = os.path.join(d, f)
+            if now - os.path.getmtime(p) > TICKET_TTL * 2:
+                os.remove(p)
+    except OSError:
+        pass
+    if root:
+        try:
+            for f in os.listdir(root):
+                p = os.path.join(root, f)
+                if f.startswith(DEPOSIT_PREFIX) and now - os.path.getmtime(p) > 600:
+                    os.remove(p)
+        except OSError:
+            pass
+
+
+class TicketError(Exception):
+    pass
+
+
+def load_ticket(spec, argv):
+    """Open the ticket GK_TICKET names, for the helper started with ARGV ([sub] + args)."""
+    m = re.fullmatch(r"([0-9a-f]{32}):([0-9a-f]{64})", spec or "")
+    if not m:
+        raise TicketError("malformed ticket")
+    tid, key = m.group(1), bytes.fromhex(m.group(2))
+    p = os.path.join(ticket_dir(), tid + ".json")
+    try:
+        with open(p) as f:
+            blob = f.read()
+    except OSError:
+        raise TicketError("no such ticket (used already, or expired)")
+    try:
+        t = json.loads(decrypt_value(blob.strip(), key))
+    except (VaultCorrupt, ValueError):
+        raise TicketError("the ticket can't be opened with this key")
+    if t.get("id") != tid or t.get("v") != 1:
+        raise TicketError("the ticket doesn't match")
+    if time.time() > t.get("exp", 0):
+        raise TicketError("the ticket expired")
+    if t.get("args") != _ticket_args_hash(argv) or t.get("sub") != argv[0]:
+        raise TicketError("the ticket was made for a different command")
+    t["key"] = key.hex()
+    try:
+        os.remove(p)  # single use; inside the sandbox this fails and the PostToolUse hook removes it
+    except OSError:
+        pass
+    return t
+
+
+def ticket_index():
+    t = _TICKET
+    return VaultIndex(bytes.fromhex(t["mhk"]), {n: tuple(e) for n, e in t["index"].items()})
+
+
+def ticket_known_name(value):
+    """The stored name of VALUE, found by the ticket's hashes (nothing decrypted), or None."""
+    if _TICKET is None:
+        return None
+    h = value_hash(value, bytes.fromhex(_TICKET["mhk"]))
+    for n, e in _TICKET["index"].items():
+        if e[0] == h and e[1] == len(value):
+            return n
+    return None
+
+
+def ticket_mask(text):
+    """Mask stored values in command output in the helper: values the command used are known in full; every
+    other value (and its encoded and reversed forms) is found by the ticket's one-time hashes."""
+    import base64
+    import binascii
+    vals = _TICKET["values"]
+    text = mask_decoded(mask(text, vals, encoded=True), vals)
+    mhk = bytes.fromhex(_TICKET["mhk"])
+    forms = VaultIndex(mhk, {"%s\x00%d" % (n, i): (h, ln, False)
+                             for i, (n, h, ln) in enumerate(_TICKET["forms"])})
+    hits = forms.find(text, min_len=3, words_below=4, include_weak=True)
+    for key, part in sorted(hits, key=lambda kv: -len(kv[1])):
+        text = text.replace(part, "{{%s}}" % key.split("\x00")[0])
+    plain = VaultIndex(mhk, {n: (e[0], e[1], False) for n, e in _TICKET["index"].items() if e[1] >= 4})
+
+    def repl(m):
+        tok = m.group(0)
+        for dec in (lambda t: base64.b64decode(t + "=" * (-len(t) % 4), validate=False),
+                    lambda t: base64.urlsafe_b64decode(t + "=" * (-len(t) % 4)),
+                    lambda t: binascii.unhexlify(t)):
+            try:
+                raw = dec(tok).decode("utf-8", "ignore")
+            except (ValueError, binascii.Error):
+                continue
+            found = plain.find(raw, min_len=4, words_below=4, include_weak=True)
+            if found:
+                return "{{%s:encoded}}" % found[0][0]
+        return tok
+    return ENCODED_TOKEN.sub(repl, text) if plain.entries else text
+
+
+def deposit(kind, item):
+    """Hand something back for the PostToolUse hook to file in .gatekeeper/."""
+    global _DEPOSIT
+    if _DEPOSIT is None:
+        _DEPOSIT = {"vault_add": {}, "rendered": [], "backups": [], "mode": None}
+    if kind == "vault_add":
+        _DEPOSIT["vault_add"].update(item)
+    elif kind == "mode":
+        _DEPOSIT["mode"] = item
+    else:
+        _DEPOSIT[kind].append(item)
+
+
+def write_deposit():
+    if _TICKET is None or _DEPOSIT is None:
+        return
+    p = os.path.join(_TICKET["root"], DEPOSIT_PREFIX + _TICKET["id"])
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(encrypt_value(json.dumps(_DEPOSIT), bytes.fromhex(_TICKET["key"])))
+
+
+def apply_deposit(root, tid, key):
+    """In the PostToolUse hook: file what the helper handed back, then remove the deposit."""
+    p = os.path.join(root, DEPOSIT_PREFIX + tid)
+    if not os.path.exists(p):
+        return None
+    try:
+        with open(p) as f:
+            dep = json.loads(decrypt_value(f.read().strip(), bytes.fromhex(key)))
+    finally:
+        os.remove(p)
+    adds = {k: str(v) for k, v in (dep.get("vault_add") or {}).items() if NAME_RE.match(k)}
+    if adds:
+        vault = vault_values(root)
+        clash = [k for k, v in adds.items() if k in vault and vault[k] != v]
+        for k, v in adds.items():
+            if k not in clash:
+                vault[k] = v
+        save_vault(root, vault)
+        if clash:
+            guard_log(root, "deposit-clash", names=",".join(sorted(clash)))
+    for out in dep.get("rendered") or []:
+        _remember_rendered(root, out)
+    for rel, text, mode in dep.get("backups") or []:
+        if os.path.isabs(rel) or ".." in _path_parts(rel):
+            continue
+        bdir = os.path.join(ensure_vault_dir(root), BACKUP_DIR, os.path.dirname(rel))
+        os.makedirs(bdir, exist_ok=True)
+        _atomic_write(os.path.join(bdir, "%s.%d" % (os.path.basename(rel), int(time.time()))), text, 0o600)
+    if dep.get("mode") in ("off", "on"):
+        set_mode(root, dep["mode"])
+    return dep
+
+
+def hook_post():
+    """PostToolUse / PostToolUseFailure: after a helper call with a ticket, file its deposit and delete the
+    ticket. Runs for every Bash call; does nothing for the rest."""
+    try:
+        data = json.load(sys.stdin)
+    except ValueError:
+        return 0
+    if data.get("tool_name") != "Bash":
+        return 0
+    root = project_root(data.get("cwd"))
+    for tid, key in GK_TICKET_RE.findall((data.get("tool_input") or {}).get("command") or ""):
+        try:
+            os.remove(os.path.join(ticket_dir(), tid + ".json"))
+        except OSError:
+            pass
+        apply_deposit(root, tid, key)
+    return 0
+
+
+def _claude_settings_files(root):
+    return [os.path.expanduser("~/.claude/settings.json"), os.path.join(root, ".claude", "settings.json"),
+            os.path.join(root, ".claude", "settings.local.json"),
+            "/Library/Application Support/ClaudeCode/managed-settings.json", "/etc/claude-code/managed-settings.json"]
+
+
+def _bash_rule_matches(rule, cmd):
+    m = re.fullmatch(r"\s*Bash(?:\((.*)\))?\s*", rule or "", re.S)
+    if not m:
+        return False
+    pat = m.group(1)
+    if pat is None or pat.strip() in ("", "*"):
+        return True
+    if pat.endswith(":*"):
+        p = pat[:-2]
+        return cmd == p or cmd.startswith(p + " ")
+    if "*" in pat:
+        return bool(re.fullmatch(".*".join(re.escape(x) for x in pat.split("*")), cmd, re.S))
+    return cmd == pat
+
+
+def mirror_permission(root, data, cmd):
+    """What Claude Code would have decided for the command Claude wrote. The hook rewrites the command, and
+    Claude Code then checks its rules against the rewritten one, so the hook answers for the original:
+    deny or ask when a deny or ask rule matches it, allow when the user's rules or mode would have run it
+    with no prompt, otherwise ask. Unsure always means ask."""
+    rules = {"allow": [], "deny": [], "ask": []}
+    for p in _claude_settings_files(root):
+        try:
+            with open(p) as f:
+                perms = (json.load(f) or {}).get("permissions") or {}
+        except (OSError, ValueError, AttributeError):
+            continue
+        for k in rules:
+            if isinstance(perms.get(k), list):
+                rules[k] += [r for r in perms[k] if isinstance(r, str)]
+    cmd = cmd.strip()
+    if any(_bash_rule_matches(r, cmd) for r in rules["deny"]):
+        return "deny"
+    if any(_bash_rule_matches(r, cmd) for r in rules["ask"]):
+        return "ask"
+    if data.get("permission_mode") == "bypassPermissions":
+        return "allow"
+    if any(_bash_rule_matches(r, cmd) for r in rules["allow"]):
+        return "allow"
+    return "ask"
+
+
+def ticket_rewrite(root, data, cmd, cwd):
+    """For a Bash command that runs the helper: the hook output that adds a ticket to each helper call in it,
+    a deny reason, or None when the command doesn't run the helper."""
+    calls = []
+    for seg in split_segments(cmd):
+        seg = seg.strip()
+        raw = _strip_prefixes(_raw_tokens(seg)) if seg and seg != "(" else []
+        h = _helper_call(raw) if raw else None
+        if h and h[0] in TICKET_SUBS:
+            calls.append((seg, h))
+    if not calls:
+        return None
+    if len(calls) > 4:
+        return "Secrets guard: too many helper calls in one command; run them one at a time."
+    me = os.path.abspath(__file__)
+    plan = []
+    if _shell_expands(cmd, only_substitution=True):
+        return ("Secrets guard: don't use $(...) or backticks in a command that runs Gatekeeper's helper; run the "
+                "helper as a plain command with its argument in single quotes.")
+    for seg, (sub, hargs) in calls:
+        if _shell_expands(seg):
+            return ("Secrets guard: put the command for Gatekeeper's helper in single quotes, e.g. "
+                    "`vault.py run -- 'curl -u $API_USER https://{{API_HOST}}/'`, so the shell hands it over as "
+                    "written ($, ` and \\ outside single quotes are changed by the shell first).")
+        try:
+            toks = shlex.split(seg)
+        except ValueError:
+            return "Secrets guard: couldn't read the quoting in this helper call; quote it simply and try again."
+        lead = 0
+        while lead < len(toks) and toks[lead] in SHELL_KEYWORDS:
+            lead += 1
+        k = next((i for i, t in enumerate(toks) if os.path.basename(t) == "vault.py"), None)
+        if k is None or toks[k + 1:k + 2] != [sub] or toks[k + 2:] != list(hargs):
+            return "Secrets guard: couldn't read this helper call; write it as `python3 .gatekeeper/vault.py SUB ARGS`."
+        if k - lead > 1 or (k - lead == 1 and not PYTHON_RE.match(os.path.basename(toks[lead]))):
+            return ("Secrets guard: run Gatekeeper's helper plainly (`python3 .gatekeeper/vault.py ...`), without "
+                    "variables or wrappers in front of it.")
+        if cmd.count(seg) != 1:
+            return "Secrets guard: run each helper call once per command."
+        plan.append((seg, toks, lead, k, sub, hargs))
+    single = len(calls) == 1 and len([x for x in split_segments(cmd) if x.strip() and x.strip() != "("]) == 1
+    decision = mirror_permission(root, data, cmd)
+    if decision == "allow" and not single and data.get("permission_mode") != "bypassPermissions":
+        # A compound command: Claude Code would check each part on its own; only a rule for the whole of it is
+        # mirrored, anything else asks.
+        decision = "allow" if _whole_command_allowed(root, cmd) else "ask"
+    if decision == "deny":
+        return "Secrets guard: your Claude Code permission rules deny this command."
+    config = load_config(root)
+    new_cmd = cmd
+    for seg, toks, lead, k, sub, hargs in plan:
+        tid, key = issue_ticket(root, sub, hargs, cwd, config)
+        py = toks[lead] if k == lead + 1 else "python3"
+        new_seg = " ".join(toks[:lead] + ["GK_TICKET=%s:%s" % (tid, key)] +
+                           [shlex.quote(t) for t in [py, me] + toks[k + 1:]])
+        new_cmd = new_cmd.replace(seg, new_seg, 1)
+    ti = dict(data.get("tool_input") or {})
+    ti["command"] = new_cmd
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": decision,
+                                   "permissionDecisionReason": "Gatekeeper added a one-time ticket for its helper.",
+                                   "updatedInput": ti}}
+
+
+def _whole_command_allowed(root, cmd):
+    for p in _claude_settings_files(root):
+        try:
+            with open(p) as f:
+                allow = ((json.load(f) or {}).get("permissions") or {}).get("allow") or []
+        except (OSError, ValueError, AttributeError):
+            continue
+        if any(isinstance(r, str) and _bash_rule_matches(r, cmd.strip()) and r.strip() not in ("Bash", "Bash(*)")
+               and "*" not in r for r in allow):
+            return True
+    return False
+
+
+def _shell_expands(cmd, only_substitution=False):
+    """True when the shell would expand $ or ` in CMD (outside single quotes) or a backslash escape changes
+    what the helper receives. With ONLY_SUBSTITUTION: only command substitution, $( or `."""
+    q = None
+    i = 0
+    while i < len(cmd):
+        c = cmd[i]
+        if q == "'":
+            if c == "'":
+                q = None
+        elif only_substitution:
+            if c == "`" or cmd.startswith("$(", i):
+                return True
+            if c == "'" and q is None:
+                q = "'"
+            elif c == '"':
+                q = None if q == '"' else '"'
+        elif c == "\\":
+            return True
+        elif c in "$`":
+            return True
+        elif c == "'" and q is None:
+            q = "'"
+        elif c == '"':
+            q = None if q == '"' else '"'
+        i += 1
+    return False
 
 
 def run_hook(cmd):
@@ -3712,6 +4237,29 @@ def _run_by_user(root):
 
 
 def _main_cli(cmd, rest):
+    global _TICKET
+    spec = os.environ.pop("GK_TICKET", None)  # never passed on to commands `run` starts
+    if cmd in TICKET_SUBS:
+        if spec:
+            try:
+                _TICKET = load_ticket(spec, [cmd] + list(rest))
+            except TicketError as e:
+                print("Gatekeeper: this helper call's ticket isn't valid (%s). Run the same command again; "
+                      "Gatekeeper's hook adds a fresh ticket to each call." % e, file=sys.stderr)
+                return 5
+            os.environ["CLAUDE_PROJECT_DIR"] = _TICKET["root"]
+        elif not _run_by_user(project_root()):
+            print("Gatekeeper: `%s` gets the values it needs from a one-time ticket that Gatekeeper's hook adds "
+                  "when Claude runs it; started any other way (a script, a copied command) it refuses. In your "
+                  "own terminal it works directly." % cmd, file=sys.stderr)
+            return 5
+    try:
+        return _main_cli_inner(cmd, rest)
+    finally:
+        write_deposit()
+
+
+def _main_cli_inner(cmd, rest):
     if cmd == "_autosend" and len(rest) == 2:
         return _autosend(rest[0], rest[1])
     if cmd in ("doctor", "version"):

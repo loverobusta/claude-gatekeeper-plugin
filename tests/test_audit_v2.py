@@ -106,7 +106,7 @@ class Base(unittest.TestCase):
 
     def decision(self, tool, tool_input):
         r = self.hook("hook-tool", {"tool_name": tool, "tool_input": tool_input})
-        return None if r is None else r["hookSpecificOutput"]["permissionDecision"]
+        return None if r is None or "updatedInput" in r["hookSpecificOutput"] else r["hookSpecificOutput"]["permissionDecision"]
 
     def bash(self, command):
         return self.decision("Bash", {"command": command})

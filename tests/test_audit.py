@@ -472,7 +472,7 @@ class ProjectTestCase(unittest.TestCase):
 
     def decision(self, tool, tool_input):
         r = self.hook("hook-tool", {"tool_name": tool, "tool_input": tool_input})
-        return None if r is None else r["hookSpecificOutput"]["permissionDecision"]
+        return None if r is None or "updatedInput" in r["hookSpecificOutput"] else r["hookSpecificOutput"]["permissionDecision"]
 
     def clip_text(self):
         return open(self.clip).read() if os.path.exists(self.clip) else ""
