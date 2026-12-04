@@ -1633,8 +1633,10 @@ def is_protected_path(path, write=False):
             return True  # nothing inside .gatekeeper/ is Claude's to change
         if base in GATEKEEPER_PRIVATE or base.endswith(".revealed.md") or base.startswith("vault.json"):
             return True
-    if base == RULES_PROJECT_FILE:
+    if base == RULES_PROJECT_FILE or base.startswith(DEPOSIT_PREFIX):
         return True
+    if any(re.fullmatch(r"gatekeeper-\d+", p) for p in parts):
+        return True  # /tmp/gatekeeper-<uid>/tickets: one-time tickets for the helper
     if fnmatch.fnmatch(base, "*.revealed.*") or base.endswith(".revealed"):
         return True
     if re.fullmatch(r"\.env(\..+)?", base) and not base.endswith(SAFE_ENV_SUFFIXES):
@@ -1960,16 +1962,25 @@ def cmd_doctor(root):
     print("  stored secrets   : %d%s" % (len(vault), (" (%d ordinary words, not blocked in messages: %s)"
                                                       % (len(weak), ", ".join(weak[:6]))) if weak else ""))
     print("  rendered files   : %d (hidden from Claude)" % len(rendered_files(root)))
-    sp = os.path.join(root, ".claude", "settings.json")
-    try:
-        with open(sp) as f:
-            hs = json.load(f)
-        hardened = any("/.gatekeeper/**" in r for r in hs.get("permissions", {}).get("deny", []))
-        sandboxed = bool(hs.get("sandbox", {}).get("enabled"))
-    except (OSError, ValueError):
-        hardened = sandboxed = False
-    print("  Claude Code rules: %s" % ("deny rules set" + (", sandbox on" if sandboxed else ", sandbox off")
-                                       if hardened else "not set; run `vault.py harden --sandbox` for an OS-level backstop"))
+    hardened = sandboxed = key_hidden = no_escape = False
+    for sp in (os.path.join(root, ".claude", "settings.json"), os.path.join(root, ".claude", "settings.local.json")):
+        try:
+            with open(sp) as f:
+                hs = json.load(f)
+        except (OSError, ValueError):
+            continue
+        sb = hs.get("sandbox") or {}
+        hardened = hardened or any("/.gatekeeper/**" in r for r in (hs.get("permissions") or {}).get("deny", []))
+        sandboxed = sandboxed or bool(sb.get("enabled"))
+        key_hidden = key_hidden or "~/.gatekeeper/keys" in ((sb.get("filesystem") or {}).get("denyRead") or [])
+        no_escape = no_escape or sb.get("allowUnsandboxedCommands") is False
+    state = "not set; run `vault.py harden --sandbox` for an OS-level backstop"
+    if hardened:
+        state = "deny rules set" + (", sandbox on" if sandboxed else ", sandbox off")
+        if sandboxed and not (key_hidden and no_escape):
+            state += " (from an older version: run `vault.py harden --sandbox` again to hide the key and stop " \
+                     "commands asking to leave the sandbox)"
+    print("  Claude Code rules: %s" % state)
     p = get_protect(root)
     print("  protecting       : %s" % (", ".join(k for k in PROTECT_KEYS if p[k]) or "(nothing)"))
     print("  allowed values   : %d" % len(load_allowlist(root)))
@@ -2759,6 +2770,21 @@ def _helper_call(raw):
     return sub, raw[k + 2:]
 
 
+def _keystore_read(raw):
+    """`security dump-keychain`, `security find-*-password -w|-g` or one naming Gatekeeper, `secret-tool
+    lookup|search` naming Gatekeeper."""
+    name, args = os.path.basename(raw[0]), raw[1:]
+    low = " ".join(args).lower()
+    if name == "security" and args:
+        if args[0] in ("dump-keychain", "export"):
+            return True
+        if re.fullmatch(r"find-(?:generic|internet)-password", args[0]):
+            return "gatekeeper" in low or any(a in ("-w", "-g") or re.fullmatch(r"-\w*[wg]\w*", a) for a in args[1:])
+    if name == "secret-tool" and args[:1] and args[0] in ("lookup", "search"):
+        return "gatekeeper" in low
+    return False
+
+
 def _env_dump(raw):
     if not raw:
         return False
@@ -2894,7 +2920,7 @@ def check_command(root, cmd, cwd, rendered, vault, depth=0):
     """Return a deny reason for a shell command, or None."""
     if depth > 4:
         return ADVICE
-    if re.search(r"GATEKEEPER_(?:TESTING|TEST_CHOICE|KEY_)", cmd):
+    if re.search(r"GATEKEEPER_(?:TESTING|TEST_CHOICE|KEY_|TICKET_)|GK_TICKET", cmd):
         return USER_ONLY_MSG
     prev = None
     for seg in split_segments(cmd):
@@ -2907,6 +2933,9 @@ def check_command(root, cmd, cwd, rendered, vault, depth=0):
         name = os.path.basename(raw[0])
         if _env_dump(raw):
             return ADVICE
+        if _keystore_read(raw):
+            return ("Secrets guard: reading passwords from the Keychain or the secret service is off-limits "
+                    "(Gatekeeper's keys and the user's other passwords). Ask the user if something needs one.")
         # Commands that run a string as a command: check the string too.
         inner = None
         if name in NESTED_SHELLS and "-c" in raw[1:]:
@@ -3024,7 +3053,7 @@ def hook_tool():
             if text and vault is None:
                 return _deny(locked)
             if text:
-                if re.search(r"GATEKEEPER_(?:TESTING|TEST_CHOICE|KEY_)|(?:^|[\s'\"/])\.gatekeeper/", text):
+                if re.search(r"GATEKEEPER_(?:TESTING|TEST_CHOICE|KEY_|TICKET_)|GK_TICKET|(?:^|[\s'\"/])\.gatekeeper/", text):
                     return _deny(USER_ONLY_MSG)
                 found = _tool_findings(root, text, vault, strict_ips=False, file_content=True)
                 if found:
@@ -3391,8 +3420,12 @@ def harden_rules(root):
     deny = ["Read(/%s)" % f for f in files]
     deny += ["Read(/**/*.env)", "Read(/**/.env)", "Read(/**/*.revealed.*)", "Read(/**/*.pem)", "Read(/**/*.key)",
              "Read(/%s/**)" % VAULT_DIR, "Edit(/%s/**)" % VAULT_DIR, "Read(/%s)" % RULES_PROJECT_FILE,
-             "Edit(/%s)" % RULES_PROJECT_FILE, "Edit(/.claude/settings.json)", "Edit(/.claude/settings.local.json)"]
-    sandbox_paths = ["./" + f for f in files if os.path.exists(os.path.join(root, f))] + ["./" + VAULT_DIR]
+             "Edit(/%s)" % RULES_PROJECT_FILE, "Edit(/.claude/settings.json)", "Edit(/.claude/settings.local.json)",
+             "Read(/%s*)" % DEPOSIT_PREFIX, "Read(~/%s/**)" % VAULT_DIR, "Edit(~/%s/**)" % VAULT_DIR]
+    # The sandbox hides the vault folder and the master key from every command Claude runs. Gatekeeper's own
+    # helper still works: its hook runs the plugin's copy with a ticket kept outside the project.
+    sandbox_paths = (["./" + f for f in files if os.path.exists(os.path.join(root, f))] + ["./" + VAULT_DIR]
+                     + ["~/%s/keys" % VAULT_DIR])
     return deny, sandbox_paths
 
 
@@ -3422,6 +3455,8 @@ def cmd_harden(root, args):
     if sandbox:
         sb = cfg.setdefault("sandbox", {})
         sb["enabled"] = True
+        # Without this, a Bash call can ask to run outside the sandbox (dangerouslyDisableSandbox).
+        sb["allowUnsandboxedCommands"] = False
         dr = sb.setdefault("filesystem", {}).setdefault("denyRead", [])
         sb_added = [x for x in sandbox_paths if x not in dr]
         dr.extend(sb_added)

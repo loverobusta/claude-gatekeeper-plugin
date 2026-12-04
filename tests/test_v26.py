@@ -421,9 +421,11 @@ class Tickets(Base):
         self.assertIn("short", out)
 
     def test_child_never_sees_the_ticket(self):
-        rc, out = self.as_claude("""python3 .gatekeeper/vault.py run -- 'sh -c "echo [${GK_TICKET}]"'""")
+        probe = "python3 -c \"import os; print(sorted(k for k in os.environ if k.startswith(chr(71) + chr(75))))\""
+        rc, out = self.as_claude("python3 .gatekeeper/vault.py run -- '%s'" % probe)
         self.assertEqual(rc, 0, out)
         self.assertEqual(out.strip(), "[]")
+        self.assertEqual(self.as_claude("python3 .gatekeeper/vault.py run -- 'echo $GK_TICKET'")[0], "deny")
 
     def test_refused_without_ticket(self):
         for args in (["run", "--", "echo {{TOKEN}}"], ["envset", "X", "{{TOKEN}}"], ["render", "t", "o"],
@@ -549,6 +551,55 @@ class Tickets(Base):
         hso = self.pre("python3 .gatekeeper/vault.py run -- 'echo {{TOKEN}}'")
         self.assertEqual(hso["permissionDecision"], "deny")
         self.assertIn("private", hso["permissionDecisionReason"])
+
+
+class HardenAndDenials(Base):
+    def test_harden_keeps_vault_hidden_and_hides_key(self):
+        rc, out, err = self.cli(["harden", "--sandbox", "--dry-run"])
+        self.assertEqual(rc, 0, err)
+        cfg = json.loads(out)
+        sb = cfg["sandbox"]
+        self.assertTrue(sb["enabled"])
+        self.assertIs(sb["allowUnsandboxedCommands"], False)
+        dr = sb["filesystem"]["denyRead"]
+        self.assertIn("./.gatekeeper", dr)
+        self.assertIn("~/.gatekeeper/keys", dr)
+        deny = cfg["permissions"]["deny"]
+        for r in ("Read(/.gatekeeper/**)", "Edit(/.gatekeeper/**)", "Read(~/.gatekeeper/**)",
+                  "Read(/.gatekeeper-deposit-*)"):
+            self.assertIn(r, deny)
+        self.assertFalse(any("/tmp" in x or "gatekeeper-" in x and "deposit" not in x for x in dr))  # tickets readable
+
+    def test_doctor_flags_old_hardening(self):
+        os.makedirs(os.path.join(self.proj, ".claude"))
+        with open(os.path.join(self.proj, ".claude", "settings.json"), "w") as f:
+            json.dump({"permissions": {"deny": ["Read(/.gatekeeper/**)"]},
+                       "sandbox": {"enabled": True, "filesystem": {"denyRead": ["./.gatekeeper"]}}}, f)
+        self.assertIn("older version", self.cli(["doctor"])[1])
+        self.assertEqual(self.cli(["harden", "--sandbox"])[0], 0)
+        out = self.cli(["doctor"])[1]
+        self.assertIn("sandbox on", out)
+        self.assertNotIn("older version", out)
+
+    def test_harden_still_user_only(self):
+        self.assertEqual(self.cli(["harden", "--sandbox"], env=self.agent_env)[0], 4)
+
+    def test_new_denials(self):
+        uid = os.getuid()
+        for cmd in ("GK_TICKET=%s:%s python3 x.py" % ("a" * 32, "b" * 64),
+                    "echo $GK_TICKET", "ls /tmp/gatekeeper-%d/tickets" % uid,
+                    "cat /tmp/gatekeeper-%d/tickets/x.json" % uid, "cat .gatekeeper-deposit-abc",
+                    "GATEKEEPER_TICKET_DIR=/tmp/x python3 .gatekeeper/vault.py status",
+                    "security find-generic-password -s gatekeeper -a master -w",
+                    "security find-generic-password -s anything -w", "security dump-keychain",
+                    "secret-tool lookup service gatekeeper", "cat ~/.gatekeeper/keys/gatekeeper.key"):
+            self.assertEqual(self.tool("Bash", {"command": cmd}), "deny", cmd)
+        self.assertEqual(self.tool("Read", {"file_path": "/tmp/gatekeeper-%d/tickets/x.json" % uid}), "deny")
+        self.assertEqual(self.tool("Read", {"file_path": os.path.join(self.proj, ".gatekeeper-deposit-x")}), "deny")
+        self.assertEqual(self.tool("Write", {"file_path": os.path.join(self.proj, "s.py"),
+                                             "content": "os.environ['GK_TICKET']\n"}), "deny")
+        for ok in ("security find-certificate -a", "git status", "ls /tmp"):
+            self.assertIsNone(self.tool("Bash", {"command": ok}), ok)
 
 
 if __name__ == "__main__":
