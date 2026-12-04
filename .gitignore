@@ -8,3 +8,6 @@ __pycache__/
 .env.*
 !.env.example
 !.env.template
+
+# Local Claude Code settings (used to switch the installed plugin off while testing a branch)
+.claude/settings.local.json

@@ -77,10 +77,49 @@ Work in small steps. After each step run `python3 -m unittest discover -s tests`
 5. `harden_rules()` update (tickets readable in the sandbox, vault not), and new denials (Keychain commands, `GK_TICKET`, ticket files).
 6. Lock pop-up and alarm, with tests using `GATEKEEPER_NO_DIALOG` / a fake `osascript` on PATH.
 7. Live test in Claude Code (VS Code): paste a dummy credential, `run`, `envset`, `render`, `scan`, `mask`, `/gatekeeper:status`; try to read the vault with a script; confirm the alarm and that `run` works with the sandbox on.
-8. Docs: README (new "How the vault is protected" section, update "What Claude can and can't do", "Harden", "Limits"), CHANGELOG 2.6.0, bump `version` in `.claude-plugin/plugin.json` and `RELEASE` in `scripts/vault.py` (a test checks they match).
+8. Version: keep `2.6.0-dev` while testing; set `2.6.0` only when releasing.
+9. Docs: README (new "How the vault is protected" section, update "What Claude can and can't do", "Harden", "Limits"), CHANGELOG 2.6.0, bump `version` in `.claude-plugin/plugin.json` and `RELEASE` in `scripts/vault.py` (a test checks they match).
+
+## Testing the branch locally without touching the installed plugin
+
+The owner already has the released plugin installed globally (`gatekeeper@loverobusta-gatekeeper`, 2.5.x). The branch build must be tested **only in this folder** and must not change or break that install.
+
+**1. Switch the installed plugin off for this folder only.** Create `.claude/settings.local.json` in the repo (git-ignored, applies to this folder only):
+
+```json
+{ "enabledPlugins": { "gatekeeper@loverobusta-gatekeeper": false } }
+```
+
+Every other project keeps the installed version. Without this, both copies would run their hooks and both would register `/gatekeeper:*` commands.
+
+**2. Start Claude Code with the branch version loaded from this folder:**
+
+```bash
+cd claude-gatekeeper-plugin
+git checkout security-patch
+claude --plugin-dir .
+```
+
+`--plugin-dir` loads the plugin straight from the folder for that session only; nothing is installed or registered, and closing the session unloads it. Run it in VS Code's integrated terminal; the VS Code chat panel starts Claude Code without this flag, so it would load neither version here (the installed one is off for this folder).
+
+**3. Check which version is active** with `/gatekeeper:status` and `python3 scripts/vault.py version` (should print the branch version, e.g. 2.6.0-dev). Set `version` in `.claude-plugin/plugin.json` and `RELEASE` to `2.6.0-dev` on the branch while testing, so it's obvious which copy is running.
+
+**4. Keep shared state separate.** Most state is per project (`.gatekeeper/` in the folder you test in), but a few things are shared per user. The branch must not overwrite them:
+
+| Shared item | Rule for the branch |
+|---|---|
+| Keychain / key store item for the new master key | Use service name `gatekeeper-dev` when `version` ends in `-dev` (or `GATEKEEPER_KEY_SERVICE` is set), `gatekeeper` only in releases |
+| `~/.gatekeeper/rules.txt` | read-only for the branch; don't rewrite it |
+| `~/.claude/gatekeeper-statusline.py` and `statusLine` in `~/.claude/settings.json` | don't run `statusline install` from the branch; if needed, write `~/.claude/gatekeeper-statusline-dev.py` instead |
+| `~/.claude/settings.json` | never written by tests; tests use a temp `HOME` |
+
+**5. Test in a scratch project, not in grazy-admin.** Create a throwaway folder with a fake `.env` and dummy values, and give it the same `.claude/settings.local.json` as step 1 if it's opened in another session. Vault migration (`vault.json` → `vault.enc.json`) must only happen in projects the branch actually runs in; the installed 2.5.x can't read `vault.enc.json`, so don't point the branch at real projects until it's released.
+
+**6. When done:** delete `.claude/settings.local.json` (or set the entry back to `true`), merge `security-patch` into `main`, release 2.6.0, then update the installed plugin with `claude plugin marketplace update loverobusta-gatekeeper` and `claude plugin update gatekeeper@loverobusta-gatekeeper`.
 
 ## Working in this repo with Gatekeeper installed
 
+- With the setup above, the **branch** version guards the session (not the installed one). It may be half-built: if it blocks normal development work, start a session without `--plugin-dir` (no Gatekeeper in this folder) for coding, and use `--plugin-dir .` sessions for testing.
 - Gatekeeper itself is probably active in your session. It will deny writing files that contain realistic IPs, hosts or tokens. Build test values from pieces at runtime, as the audit suites do: `ip(78, 23, 42, 3)`, `"hunter" + "22x"`.
 - Tests set `GATEKEEPER_TESTING=1` to stand in for the user's terminal. Claude's own commands must never set it (the hook denies that).
 - Python standard library only. No new dependencies.
