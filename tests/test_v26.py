@@ -451,6 +451,19 @@ class Tickets(Base):
         self.hook("hook-post", {"tool_name": "Bash", "tool_input": {"command": run}})  # e.g. the call failed
         self.assertEqual(os.listdir(self.tickets), [])
 
+    def test_background_run_keeps_its_ticket(self):
+        payload = {"tool_name": "Bash", "tool_input": {"command": "python3 .gatekeeper/vault.py run -- 'echo {{TOKEN}}'",
+                                                       "run_in_background": True}}
+        hso = self.hook("hook-tool", payload)["hookSpecificOutput"]
+        run = hso["updatedInput"]["command"]
+        self.assertTrue(hso["updatedInput"]["run_in_background"])
+        self.hook("hook-post", {"tool_name": "Bash", "tool_input": hso["updatedInput"]})  # fires at start
+        p = subprocess.run(["bash", "-c", run], cwd=self.proj, env=self.user_env, capture_output=True, text=True)
+        self.assertEqual((p.returncode, p.stdout.strip()), (0, "{{TOKEN}}"))
+        bg = self.hook("hook-tool", {"tool_name": "Bash", "tool_input": {
+            "command": "python3 .gatekeeper/vault.py mask .", "run_in_background": True}})
+        self.assertEqual(bg["hookSpecificOutput"]["permissionDecision"], "deny")
+
     def test_expired_ticket_refused(self):
         hso = self.pre("python3 .gatekeeper/vault.py run -- 'echo {{TOKEN}}'")
         run = hso["updatedInput"]["command"]
@@ -504,6 +517,8 @@ class Tickets(Base):
         rc, out = self.as_claude("python3 .gatekeeper/vault.py status")
         self.assertEqual(rc, 0, out)
         self.assertIn("Gatekeeper ON", out)
+        self.assertIn("Stored secrets: 5", out)
+        self.assertIn("Locked at the system level (Claude Code sandbox): no", out)
         self.assertEqual([f for f in os.listdir(self.proj) if f.startswith(".gatekeeper-deposit-")], [])
 
     def test_compound_with_fallback_paths(self):

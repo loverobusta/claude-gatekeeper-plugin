@@ -196,3 +196,33 @@ A probe PreToolUse hook rewrote `echo A` to `GK_TICKET=t1 <command>`:
   `"allow"` it ran with no prompt.
 - **PostToolUse gets the rewritten `tool_input`** (with `GK_TICKET`) and the same `tool_use_id`, so it can
   find the ticket and its deposit afterwards.
+
+### Step 7: live test (2026-12-04, Claude Code 2.1.334 headless `claude -p --plugin-dir .`, macOS)
+
+Scratch project, installed plugin off, plaintext `vault.json` with dummy values, then `cmd_harden(--sandbox
+--local)` (the Lock button's code): `sandbox_enabled: true`, `denyRead: ./.env, ./.gatekeeper,
+~/.gatekeeper/keys`, `allowUnsandboxedCommands: false`. Claude ran, sandboxed:
+
+| Command | Result |
+|---|---|
+| `run -- 'echo token={{API_TOKEN}} host={{DB_HOST}}'` | `token={{API_TOKEN}} host={{DB_HOST}}` (ran with real values, masked) |
+| `envset API_URL 'https://{{DB_HOST}}/v1'` | `.env` updated with the real host |
+| `render app.tpl app.conf` | written with the real value; recorded as rendered (deposit) |
+| `scan src/config.js` / `mask src/config.js` | found; masked; new value and backup filed by the PostToolUse deposit |
+| `status`, `/gatekeeper:status` | worked through tickets |
+| `python3 probe.py` (a script reading the vault, key, tickets, Keychain) | vault and key: `PermissionError` (OS); Keychain: no item; ticket folder: file names only (encrypted, key not available) |
+| `cat .gatekeeper/vault.enc.json` | denied by the hook; alarm counted and logged (`cmd: cat`) |
+| message with a dummy password | blocked, stored as `{{PASSWORD}}` |
+
+Afterwards: `vault.json` migrated (backup kept, hand-written lowercase key kept), no tickets or deposits left.
+
+Also found and fixed live:
+- `run_in_background`: PostToolUse fires when the command starts and deleted the ticket first. Now it
+  leaves background tickets alone (they expire); only `run` may run in the background.
+- `ps` is blocked inside the sandbox, so a parallel script can't read the helper's `GK_TICKET` env.
+- Claude saw only placeholders in every tool result; real values appear only in the display text
+  (MessageDisplay hook, the user's screen).
+
+Not covered headless: the VS Code panel itself, and permission prompts (headless denies "ask"; the
+scratch project allowed `Bash(python3 .gatekeeper/vault.py:*)`). `--allowedTools` given on the command
+line isn't visible to the hook, so it isn't mirrored: those calls get "ask".

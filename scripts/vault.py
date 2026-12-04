@@ -2411,7 +2411,7 @@ def hook_prompt():
             action = "auto"
 
         head = ("Secrets guard: your message was NOT sent to Claude because it contains credentials.\n"
-                "They are now saved only on this computer, in .gatekeeper/vault.json:\n" + summary + "\n\n")
+                "They are now saved only on this computer, in Gatekeeper's vault (.gatekeeper/):\n" + summary + "\n\n")
         if action == "auto":
             copied = copy_to_clipboard(rewritten)
             clean = not detect(rewritten, vault_index(root), load_allowlist(root), load_watchlist(root), get_protect(root), load_rules(root))
@@ -2429,7 +2429,7 @@ def hook_prompt():
                     "decision": "block",
                     "reason": ("Secrets guard: credentials replaced with placeholders. Sending this instead:\n\n"
                                "    " + rewritten.replace("\n", "\n    ") + "\n\n"
-                               "(Saved in .gatekeeper/vault.json:\n" + summary + ")\n"
+                               "(Saved in Gatekeeper's vault on this computer:\n" + summary + ")\n"
                                "If it doesn't send by itself in a moment, press Cmd+V and Enter." + _autosend_note(root)),
                     "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "suppressOriginalPrompt": True},
                 })
@@ -3881,6 +3881,7 @@ def issue_ticket(root, sub, hargs, cwd, config):
                 "protect": get_protect(root), "rules": [list(r) for r in load_rules(root)],
                 "rendered": sorted(rendered_files(root)), "mode": get_mode(root),
                 "disable_ok": bool(config.get("disable_requested")), "blocked": blocked_today(root),
+                "locked": fully_locked(root),
                 "protect_table": _protect_table(root) if sub == "status" else ""},
     }
     d = _private_dir(ticket_dir(), 1 if os.environ.get("GATEKEEPER_TICKET_DIR") else 2)
@@ -4059,6 +4060,8 @@ def hook_post():
     if data.get("tool_name") != "Bash":
         return 0
     root = project_root(data.get("cwd"))
+    if (data.get("tool_input") or {}).get("run_in_background"):
+        return 0  # this fires when the command starts: the helper still needs its ticket (it expires on its own)
     for tid, key in GK_TICKET_RE.findall((data.get("tool_input") or {}).get("command") or ""):
         try:
             os.remove(os.path.join(ticket_dir(), tid + ".json"))
@@ -4132,6 +4135,9 @@ def ticket_rewrite(root, data, cmd, cwd):
         return "Secrets guard: too many helper calls in one command; run them one at a time."
     me = os.path.abspath(__file__)
     plan = []
+    if (data.get("tool_input") or {}).get("run_in_background") and any(h[0] != "run" for _, h in calls):
+        return ("Secrets guard: only `vault.py run` can run in the background; run `%s` in the foreground so "
+                "what it saves reaches the vault." % next(h[0] for _, h in calls if h[0] != "run"))
     if _shell_expands(cmd, only_substitution=True):
         return ("Secrets guard: don't use $(...) or backticks in a command that runs Gatekeeper's helper; run the "
                 "helper as a plain command with its argument in single quotes.")
@@ -4494,6 +4500,10 @@ def _main_cli_inner(cmd, rest):
         print(_protect_table(root))
         allow = sorted(load_allowlist(root))
         print("Allowed (never gatekept): %s" % (", ".join(allow) if allow else "(none)"))
+        print("Stored secrets: %d" % len(vault_names(root)))
+        locked = _TICKET["ctx"].get("locked") if _TICKET is not None else fully_locked(root)
+        print("Locked at the system level (Claude Code sandbox): %s" % ("yes" if locked else
+              "no (the user can lock it with `python3 .gatekeeper/vault.py harden --sandbox`)"))
         n = _TICKET["ctx"].get("blocked", 0) if _TICKET is not None else blocked_today(root)
         print("Blocked attempts on the vault today: %d%s" % (n, " (see .gatekeeper/guard.log)" if n else ""))
         return 0
