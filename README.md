@@ -272,7 +272,13 @@ The guard keeps new secrets out of the conversation, but a password or API key a
 src/db.ts: DATABASE_URL x1, DB_PASSWORD x1, STRIPE_KEY x1
 ```
 
-It reports **credentials only**: passwords, API keys and tokens (OpenAI, Anthropic, AWS, GitHub, Stripe, Slack, Google…), private keys, JWTs, connection strings that contain a password, and secret `KEY=value` lines. Domains, host names, database endpoints and IP addresses are not reported. Dependency and build folders (`node_modules`, `dist`, `build`, `.git`, `vendor`) and secret files such as `.env` are skipped.
+It reports **credentials whose real value is written in the file**: passwords, API keys and tokens (OpenAI, Anthropic, AWS, GitHub, Stripe, Slack, Google…), private keys, JWTs, connection strings that contain a password, and secret `KEY=value` lines with an actual value.
+
+It does **not** report:
+- code that only refers to a secret kept in `.env` or elsewhere: `process.env.DB_PASSWORD`, `os.getenv("DB_PASSWORD")`, `env('API_KEY')`, `${DB_PASSWORD}`, `${{ secrets.DB_PASSWORD }}`, `config.get('db.password')`;
+- placeholders and empty values: `your-password-here`, `changeme`, `REPLACE_ME`, `<password>`, `xxxxxx`, `DB_PASSWORD=`, `postgres://user:<password>@…`;
+- code that merely mentions a password: `password: string`, `bcrypt.hash(password)`, `req.body.password`;
+- domains, host names, database endpoints and IP addresses. Dependency and build folders (`node_modules`, `dist`, `build`, `.git`, `vendor`) and secret files such as `.env` are skipped.
 
 In your terminal:
 
@@ -402,7 +408,7 @@ tests/test_v23.py                 2.3.0 behaviour: terminal-only commands, fail-
 ```
 
 ```bash
-python3 -m unittest discover -s tests -v        # 271 tests
+python3 -m unittest discover -s tests -v        # 272 tests
 GK_VAULT=~/.claude/plugins/cache/loverobusta-gatekeeper/gatekeeper/<version>/scripts/vault.py \
   python3 -m unittest tests/test_audit.py tests/test_audit_v2.py   # test an installed copy instead
 ```

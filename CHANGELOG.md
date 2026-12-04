@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.6.1 (2026-12-04)
+
+- **`/gatekeeper:scan` reports only real values.** A password, key or token is reported when its actual value is written in the file. Code that reads it from `.env` or a secret store (`process.env.X`, `os.getenv(...)`, `env('X')`, `${X}`, `${{ secrets.X }}`, `config.get(...)`, `System.getenv(...)`), placeholders (`your-password-here`, `changeme`, `REPLACE_ME`, `<password>`, `xxxx`), empty values, types (`password: string`) and code like `bcrypt.hash(password)` are no longer reported. A value already stored in the vault is always reported if it turns up in a file.
+- Fixed: an empty `KEY=` line (for example `DB_PASSWORD=`) was read together with the next line as its value, in scans and in message checks.
+
 ## 2.6.0 (2026-12-04)
 
 - **Removed `/gatekeeper:mask`** and the `vault.py mask` / `unmask` commands. Backups that older versions left in `.gatekeeper/backups/` stay hidden from Claude; delete them when you no longer need them.

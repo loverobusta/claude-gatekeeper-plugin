@@ -1,7 +1,7 @@
 {
   "name": "gatekeeper",
   "description": "Secrets guard for Claude Code. Server IPs, database and RDS endpoints, domains, .env values and API keys are kept behind placeholders like {{SERVER_IP}}: blocked before Claude sees them, filled in only when a command runs on your computer, and shown to you with real values on screen.",
-  "version": "2.6.0",
+  "version": "2.6.1",
   "author": {
     "name": "loverobusta"
   },

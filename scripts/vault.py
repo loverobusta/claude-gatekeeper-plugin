@@ -809,13 +809,13 @@ SECRET_KEY_NAMES = re.compile(
     r"DSN|DATABASE_URL|DB_URL|CONNECTION_STRING|DB_HOST|DB_USER|HOST|SERVER_IP|IP_ADDRESS|ENDPOINT)",
     re.I,
 )
-KV_LINE = re.compile(r"(?m)^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_-]*)\s*(?:=|:\s)\s*(.+?)\s*$")
+KV_LINE = re.compile(r"(?m)^[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_-]*)[ \t]*(?:=|:[ \t])[ \t]*(.+?)[ \t]*$")
 BEARER = re.compile(r"(?i)\b(?:authorization\s*[:=]\s*)?(?:bearer|token|basic)\s+([A-Za-z0-9._~+/=-]{12,})")
 SAID_NOT_VALUE = (r"hash|encod|encrypt|undefined|null|missing|expired|invalid|incorrect|wrong|empty|required|"
                   r"stored|saved|rotated|reset|changed|leaked|blank|correct|too[-_]?short|placeholder")
-SAID_SECRET = re.compile(r"(?i)\b(password|passwd|passcode|secret|api[ _-]?key|token|pin)\s+(?:is|=|:)\s*"
+SAID_SECRET = re.compile(r"(?i)\b(password|passwd|passcode|secret|api[ _-]?key|token|pin)[ \t]+(?:is|=|:)[ \t]*"
                          r"[\"']?([^\s\"',;]{4,})")
-KV_INLINE = re.compile(r"(?:^|(?<=[\s,;(]))([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s,;)]+)")
+KV_INLINE = re.compile(r"(?:^|(?<=[\s,;(]))([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*(\"[^\"\n]*\"|'[^'\n]*'|[^\s,;)]+)")
 HARMLESS_VALUES = {"", "true", "false", "null", "none", "localhost", "127.0.0.1", "0.0.0.0",
                    "changeme", "xxx", "your_value_here", "example"}
 
@@ -1236,7 +1236,7 @@ def copy_to_clipboard(text):
     return False
 
 
-RELEASE = "2.6.0"  # keep equal to .claude-plugin/plugin.json (a test checks it)
+RELEASE = "2.6.1"  # keep equal to .claude-plugin/plugin.json (a test checks it)
 
 
 def _plugin_version():
@@ -2935,14 +2935,54 @@ def _is_hostlike(value):
     return bool(HOSTLIKE.match(v)) and "@" not in v
 
 
+SCAN_PLACEHOLDER = re.compile(
+    r"(?i)^(?:x{3,}|\*{3,}|\.{3,}|-+|0+|null|none|nil|undefined|true|false|empty|tbd|todo|fixme|"
+    r"password|passwd|secret|token|key|apikey|api_key|changeme|change_me|change-me|replace_?me|replaceme|"
+    r"example|sample|dummy|test|demo|default|placeholder|redacted|hidden|masked)$"
+    r"|your[_\-\s]|[_\-\s]here$|^<.*>$|^\[.*\]$|^%\(?\w+\)?s?%?$|change[_\-]?me|replace[_\-]?me|"
+    r"placeholder|example|redacted|x{6,}|\*{4,}")
+SCAN_CODE = re.compile(
+    r"[()\[\]{};]|=>|\$\{|\$\(|^\$[A-Za-z_]|%[A-Za-z_]+%|\bawait\b|\bnew\b|\breturn\b|"
+    r"process\.env|os\.environ|getenv|\benv\b|import\.meta|\bsecrets\.|\bvars\.|\bconfig\.|\bsettings\.|"
+    r"\bENV\[|System\.getenv|ConfigurationManager|Environment\.")
+
+
+def _literal_secret(value):
+    """True when VALUE looks like a real secret written into the file, not code that fetches one (process.env.X,
+    os.getenv(...), ${VAR}, ${{ secrets.X }}), a type (string), a placeholder (your-password-here, REPLACE_ME,
+    <password>, xxxx) or an empty value."""
+    v = value.strip().strip("\"'`").strip()
+    if len(v) < 6 or SCAN_PLACEHOLDER.search(v) or SCAN_CODE.search(v):
+        return False
+    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*[,;]?", v) and not re.search(r"\d", v):
+        return len(v) >= 16 and bool(re.search(r"[a-z]", v)) and bool(re.search(r"[A-Z]", v)) and "_" not in v \
+            and "." not in v  # a long random-looking word, not an identifier like req.body.password
+    return True
+
+
 def scan_credentials(root, text):
-    """Credentials in TEXT: passwords, API keys, tokens, private keys, connection strings with a password,
-    secret KEY=value pairs, and stored vault values that are credentials. Domains, hosts and IPs are left out."""
+    """Credentials written into TEXT: passwords, API keys, tokens, private keys, connection strings with a
+    password, secret KEY=value pairs with a real value, and stored vault values that are credentials. Code that
+    only refers to a secret kept elsewhere (process.env.DB_PASSWORD, os.getenv(...), ${VAR}), placeholders and
+    empty values are not reported. Domains, hosts and IPs are left out."""
     prot = {k: False for k in PROTECT_KEYS}
     prot["secrets"] = True
     vault = {k: v for k, v in load_vault(root).items() if not _is_hostlike(v) and not is_weak_value(v)}
-    found = detect(text, vault, load_allowlist(root), load_watchlist(root), prot, ())
-    return [(n, v) for n, v in found if not _is_hostlike(v) and not PLACEHOLDER_RE.fullmatch(v)]
+    stored = set(vault.values())
+    out = []
+    for n, v in detect(text, vault, load_allowlist(root), load_watchlist(root), prot, ()):
+        if _is_hostlike(v) or PLACEHOLDER_RE.fullmatch(v):
+            continue
+        if v in stored or _literal_secret(_uri_password(v)):
+            out.append((n, v))  # a value already in the vault is a leak even if it looks ordinary
+    return out
+
+
+def _uri_password(v):
+    """For a connection string, the password part (so user:password@host and user:<password>@host are
+    judged by the password); otherwise V itself."""
+    m = re.match(r"^[a-z][a-z0-9+.-]*://[^:/@\s]*:([^@\s]*)@", v, re.I)
+    return m.group(1) if m else v
 
 
 def _scan_report(label, found):

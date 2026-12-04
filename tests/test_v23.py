@@ -170,5 +170,35 @@ class V23(unittest.TestCase):
         self.assertEqual(self.tool("Read", {"file_path": bak}), "deny")  # left by older versions
 
 
+    def test_scan_ignores_references_placeholders_and_code(self):
+        quiet = [
+            'const DB_PASSWORD = process.env.DB_PASSWORD;', 'password = os.getenv("DB_PASSWORD")',
+            "api_key = env('API_KEY')", 'DB_PASSWORD: ${DB_PASSWORD}', '- DB_PASSWORD=${DB_PASSWORD:-}',
+            'DB_PASSWORD: ${{ secrets.DB_PASSWORD }}', "password: config.get('db.password')",
+            'const password = req.body.password;', 'if (password === undefined) throw new Error("password missing")',
+            'DB_PASSWORD=', '"password": ""', 'DB_PASSWORD=your-password-here', 'DB_PASSWORD=changeme',
+            "password: '<your-password>'", 'API_KEY=xxxxxxxxxxxx', 'SECRET_KEY=REPLACE_ME', 'password: string;',
+            'password: z.string().min(8),', 'password: await bcrypt.hash(password, 10),',
+            'const token = jwt.sign(payload, process.env.JWT_SECRET)', 'DB_PASSWORD=$DB_PASSWORD',
+            'password = get_secret("db/password")', 'DATABASE_URL=postgres://user:<password>@localhost:5432/app',
+            'mongodb://admin:${MONGO_PASSWORD}@mongo:27017', "password: <%= ENV['DB_PASSWORD'] %>",
+            'String pw = System.getenv("DB_PASSWORD");']
+        real = {
+            "DB_PASSWORD": 'const DB_PASSWORD = "%s";' % ("Sup3r" + "S3cret!x9"),
+            "DB_PASSWORD ": "DB_PASSWORD=" + "Fake123" + "Pass",
+            "DATABASE_URL": 'const url = "postgres://admin:%s@db.internal.net:5432/app";' % ("Hunter" + "22xyz"),
+            "STRIPE_KEY": 'const key = "%s";' % ("sk_live_" + "51HxQabcdefghijklmnopqrstu"),
+            "JWT_SECRET": 'JWT_SECRET: "%s"' % ("a8f5f167f44f" + "4964e6c998dee827110c"),
+            "PASSWORD": 'password = "%s"' % ("CorrectHorse" + "BatteryStaple")}
+        self._write("src/quiet.ts", "\n".join(quiet) + "\n")
+        rc, out, _ = self.cli(["scan", "src/quiet.ts"])
+        self.assertEqual((rc, out.strip()), (0, "No credentials found in src/quiet.ts."))
+        for name, line in real.items():
+            self._write("src/real.ts", line + "\n")
+            rc, out, _ = self.cli(["scan", "src/real.ts"])
+            self.assertEqual(rc, 1, line)
+            self.assertIn(name.strip(), out)
+
+
 if __name__ == "__main__":
     unittest.main()
