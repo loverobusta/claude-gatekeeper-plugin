@@ -25,6 +25,9 @@ import sys
 import tempfile
 import threading
 import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from gkvault import read_vault  # noqa: E402
 from unittest import mock
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -35,6 +38,9 @@ with open(os.path.join(REPO, ".claude-plugin", "plugin.json")) as _f:
 _spec = importlib.util.spec_from_file_location("gk_vault", VAULT)
 gk = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(gk)
+# In-process calls that save the vault must never make a key in the real ~/.gatekeeper.
+_KEYS = tempfile.mkdtemp(prefix="gk-keys-")
+gk.key_file = lambda: os.path.join(_KEYS, "master.key")
 
 # A fake pbcopy so copy_to_clipboard() writes to a file instead of the real clipboard.
 FAKE_BIN = tempfile.mkdtemp(prefix="gk-bin-")
@@ -472,8 +478,7 @@ class ProjectTestCase(unittest.TestCase):
         return open(self.clip).read() if os.path.exists(self.clip) else ""
 
     def vault(self):
-        p = os.path.join(self.proj, ".gatekeeper", "vault.json")
-        return json.load(open(p)) if os.path.exists(p) else {}
+        return read_vault(self.proj, self.env)
 
     def store(self, name, value):
         rc, _, err = self.cli(["set", name], stdin=value)
@@ -702,7 +707,7 @@ class CliTests(ProjectTestCase):
 
     def test_vault_file_is_mode_600(self):
         self.store("SERVER_IP", "78.23.42.3")
-        mode = stat.S_IMODE(os.stat(os.path.join(self.proj, ".gatekeeper", "vault.json")).st_mode)
+        mode = stat.S_IMODE(os.stat(os.path.join(self.proj, ".gatekeeper", "vault.enc.json")).st_mode)
         self.assertEqual(mode, 0o600)
 
     def test_remove(self):
@@ -824,7 +829,7 @@ class CliTests(ProjectTestCase):
         with open(vp, "w") as f:
             json.dump({"server_ip": "78.23.42.3"}, f)
         self.store("NEW", "x123456")
-        self.assertIn("server_ip", json.load(open(vp)))
+        self.assertIn("server_ip", read_vault(self.proj, self.env, with_extra=True))
 
 
 # ======================================================================

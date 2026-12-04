@@ -7,6 +7,9 @@ import tempfile
 import re
 import unittest
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from gkvault import read_vault  # noqa: E402
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VAULT = os.path.join(ROOT, "scripts", "vault.py")
 
@@ -19,8 +22,8 @@ def message_body(reason):
 class GatekeeperTest(unittest.TestCase):
     def setUp(self):
         self.proj = tempfile.mkdtemp(prefix="gk-proj-")
-        self.env = dict(os.environ)
-        for k in ("CLAUDE_PROJECT_DIR", "GATEKEEPER_TEST_CHOICE"):
+        self.env = dict(os.environ, HOME=tempfile.mkdtemp(prefix="gk-home-"))
+        for k in ("CLAUDE_PROJECT_DIR", "GATEKEEPER_TEST_CHOICE", "GATEKEEPER_KEY_FILE", "GATEKEEPER_KEY_SERVICE"):
             self.env.pop(k, None)
         self.env.update({"GATEKEEPER_TESTING": "1", "GATEKEEPER_NO_DIALOG": "1", "GATEKEEPER_NO_AUTOSEND": "1"})
 
@@ -41,8 +44,7 @@ class GatekeeperTest(unittest.TestCase):
         self.assertEqual(r["decision"], "block")
         self.assertIn("{{SERVER_IP}}", r["reason"])
         self.assertIn("server ip - {{SERVER_IP}} is down", r["reason"])
-        with open(os.path.join(self.proj, ".gatekeeper", "vault.json")) as f:
-            self.assertEqual(json.load(f)["SERVER_IP"], "78.23.42.3")
+        self.assertEqual(read_vault(self.proj, self.env)["SERVER_IP"], "78.23.42.3")
 
     def test_manual_mode_and_off_mode(self):
         self.run_vault(["init"])
@@ -118,8 +120,7 @@ class GatekeeperTest(unittest.TestCase):
                "api https://api.grazy.in/v1/orders and site grazy.in")
         r = self.hook("hook-prompt", {"prompt": msg})
         self.assertEqual(r["decision"], "block")
-        with open(os.path.join(self.proj, ".gatekeeper", "vault.json")) as f:
-            vals = set(json.load(f).values())
+        vals = set(read_vault(self.proj, self.env).values())
         for v in ("78.23.42.3", "10.0.1.25", "grazy.c9xyz.ap-south-1.rds.amazonaws.com", "api.grazy.in", "grazy.in"):
             self.assertIn(v, vals)
         self.assertIn("#guard-allow", r["reason"])
@@ -245,8 +246,7 @@ class GatekeeperTest(unittest.TestCase):
         msg = ("Host: db-prod-01.internal.example.net\nHost2: redis-cache.prod.example.net\n"
                "see api.example.net and https://docs.github.com/en and db.internal.github.io")
         r = self.hook("hook-prompt", {"prompt": msg})
-        with open(os.path.join(self.proj, ".gatekeeper", "vault.json")) as f:
-            vals = set(json.load(f).values())
+        vals = set(read_vault(self.proj, self.env).values())
         for v in ("db-prod-01.internal.example.net", "redis-cache.prod.example.net", "api.example.net",
                   "db.internal.github.io"):
             self.assertIn(v, vals)

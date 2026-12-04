@@ -126,7 +126,7 @@ def ensure_vault_dir(root):
     gi = os.path.join(d, ".gitignore")
     if not os.path.exists(gi):
         with open(gi, "w") as f:
-            f.write("# Never commit real secrets\nvault.json\nguard.log\n.autosend\n*.revealed.*\n")
+            f.write("# Never commit real secrets\nvault.json\nvault.json.*\nvault.enc.json\nguard.log\n.autosend\n*.revealed.*\n")
     script = os.path.join(d, "vault.py")
     if not os.path.exists(script) and os.path.abspath(script) != os.path.abspath(__file__):
         try:
@@ -139,7 +139,7 @@ def ensure_vault_dir(root):
         with open(cfg, "w") as f:
             json.dump({"guard": True, "mode": "ask"}, f, indent=2)
     root_gi = os.path.join(root, ".gitignore")
-    wanted = [".gatekeeper/vault.json", "*.revealed.*", ".env", ".env.*", "!.env.example", "!.env.template"]
+    wanted = [".gatekeeper/vault.json", ".gatekeeper/vault.enc.json", "*.revealed.*", ".env", ".env.*", "!.env.example", "!.env.template"]
     existing = ""
     if os.path.exists(root_gi):
         with open(root_gi) as f:
@@ -173,24 +173,267 @@ def _read_vault_raw(root):
 
 
 def load_vault(root):
+    """Real values by name. Empty when the vault can't be read; callers that must fail closed use
+    vault_values() instead and handle VaultCorrupt."""
     try:
-        data = _read_vault_raw(root)
-    except (VaultCorrupt, OSError):
+        return vault_values(root)
+    except (VaultCorrupt, OSError, KeyError_):
         return {}
-    return {k: str(v) for k, v in data.items() if NAME_RE.match(k)}
+
+
+# ---------------------------------------------------------------- encrypted vault (vault.enc.json)
+# {"version": 2, "salt": <hex>, "kc": <key check>, "names": {NAME: {"h": <keyed hash>, "len": n, "c": <ciphertext>}},
+#  "extra": {<hand-written lowercase keys, kept as they were>}}
+# h (BLAKE2b keyed with the vault's hash key) lets the hooks check text for stored values without decrypting;
+# c (AES-256-CBC via openssl) is decrypted only to use a value. Without openssl the vault stays vault.json.
+
+VAULT_ENC_FILE = "vault.enc.json"
+
+
+def have_openssl():
+    return bool(shutil.which("openssl")) and os.environ.get("GATEKEEPER_NO_OPENSSL") != "1"
+
+
+def _openssl(args, data, key):
+    """Run openssl enc with KEY passed through a pipe (never on the command line, where `ps` shows it)."""
+    r, w = os.pipe()
+    try:
+        os.write(w, key.hex().encode() + b"\n")
+        os.close(w)
+        w = None
+        p = subprocess.run(["openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-iter", "1000", "-md", "sha256",
+                            "-pass", "fd:%d" % r] + args, input=data, capture_output=True, pass_fds=(r,),
+                           timeout=20)
+    finally:
+        os.close(r)
+        if w is not None:
+            os.close(w)
+    if p.returncode != 0:
+        raise VaultCorrupt("openssl failed: %s" % p.stderr.decode(errors="replace").strip()[:200])
+    return p.stdout
+
+
+def encrypt_value(value, key):
+    return _openssl(["-salt", "-a", "-A"], value.encode(), key).decode().strip()
+
+
+def decrypt_value(c, key):
+    return _openssl(["-d", "-a", "-A"], (c + "\n").encode(), key).decode()
+
+
+def value_hash(value, hkey):
+    import hashlib
+    return hashlib.blake2b(value.encode(), key=hkey, digest_size=32).hexdigest()
+
+
+def _key_check(ekey):
+    import hashlib
+    import hmac
+    return hmac.new(ekey, b"gatekeeper key check", hashlib.sha256).hexdigest()[:32]
+
+
+def vault_keys(salt, create=False):
+    """(encryption key, hash key) for the vault with SALT, or raise KeyError_ when there is no master key."""
+    m = master_key(create=create)
+    if m is None:
+        raise KeyError_("no master key at %s" % key_file())
+    return derive_key(m, "enc", salt), derive_key(m, "hash", salt)
+
+
+def _enc_path(root):
+    return os.path.join(vault_dir(root), VAULT_ENC_FILE)
+
+
+def _read_vault_enc(root):
+    """The encrypted vault as a dict (structure checked), None if there is none, or raise VaultCorrupt."""
+    p = _enc_path(root)
+    if not os.path.exists(p):
+        return None
+    try:
+        with open(p) as f:
+            data = json.load(f)
+    except ValueError:
+        raise VaultCorrupt(p)
+    ok = (isinstance(data, dict) and data.get("version") == 2 and isinstance(data.get("salt"), str)
+          and isinstance(data.get("names"), dict) and isinstance(data.get("extra", {}), dict))
+    if ok:
+        for name, e in data["names"].items():
+            if not (NAME_RE.match(name) and isinstance(e, dict) and isinstance(e.get("h"), str)
+                    and isinstance(e.get("len"), int) and isinstance(e.get("c"), str)):
+                ok = False
+                break
+    if not ok:
+        raise VaultCorrupt(p)
+    return data
+
+
+def _check_key(data, ekey, p):
+    if data.get("kc") and data["kc"] != _key_check(ekey):
+        raise KeyError_("the master key at %s doesn't open %s (was the key file replaced?)" % (key_file(), p))
+
+
+def vault_values(root):
+    """All real values by name, decrypted and checked against their hashes. Raises VaultCorrupt or KeyError_:
+    a vault that can't be opened is never read as empty by code that writes it."""
+    migrate_vault(root)
+    data = _read_vault_enc(root)
+    if data is None:
+        raw = _read_vault_raw(root)
+        return {k: str(v) for k, v in raw.items() if NAME_RE.match(k)}
+    return _decrypt_all(root, data)
+
+
+def vault_meta(root):
+    """(hash key, {name: (hash, length)}) for checking text without decrypting anything. For a plaintext
+    vault (no openssl) the hashes are computed here. Raises VaultCorrupt or KeyError_."""
+    migrate_vault(root)
+    data = _read_vault_enc(root)
+    if data is None:
+        import hashlib
+        vals = {k: str(v) for k, v in _read_vault_raw(root).items() if NAME_RE.match(k)}
+        hkey = hashlib.sha256(b"gatekeeper plaintext vault").digest()
+        return hkey, {k: (value_hash(v, hkey), len(v)) for k, v in vals.items()}
+    if not data["names"]:
+        return b"", {}
+    ekey, hkey = vault_keys(data["salt"])
+    _check_key(data, ekey, _enc_path(root))
+    return hkey, {k: (e["h"], e["len"]) for k, e in data["names"].items()}
+
+
+def vault_names(root):
+    """Stored names without opening any value (no key needed)."""
+    try:
+        data = _read_vault_enc(root)
+        if data is None:
+            return sorted(k for k in _read_vault_raw(root) if NAME_RE.match(k))
+        return sorted(data["names"])
+    except (VaultCorrupt, OSError):
+        return []
+
+
+def _write_enc(root, names, extra, salt, ekey):
+    d = ensure_vault_dir(root)
+    p = os.path.join(d, VAULT_ENC_FILE)
+    doc = {"version": 2, "salt": salt, "kc": _key_check(ekey), "names": names, "extra": extra}
+    _atomic_write(p, json.dumps(doc, indent=2, sort_keys=True) + "\n", 0o600)
+
+
+def _backup_corrupt(p):
+    bak = "%s.corrupt-%d" % (p, int(time.time()))
+    shutil.copy2(p, bak)
+    os.chmod(bak, 0o600)
+    return bak
+
+
+def _decrypt_all(root, data):
+    if not data["names"]:
+        return {}
+    ekey, hkey = vault_keys(data["salt"])
+    _check_key(data, ekey, _enc_path(root))
+    out = {}
+    for name, e in data["names"].items():
+        v = decrypt_value(e["c"], ekey)
+        if value_hash(v, hkey) != e["h"]:
+            raise VaultCorrupt("%s: the stored value of %s doesn't match its check" % (_enc_path(root), name))
+        out[name] = v
+    return out
+
+
+def _store_enc(root, existing, values, extra):
+    """Write VALUES (every name) to vault.enc.json, re-encrypting only what changed."""
+    import secrets
+    if existing is None:
+        existing = {"salt": secrets.token_hex(16), "names": {}, "extra": {}}
+    p = _enc_path(root)
+    if existing["names"] and master_key() is None:
+        raise KeyError_("no master key at %s, so %s can't be opened; nothing was saved." % (key_file(), p))
+    ekey, hkey = vault_keys(existing["salt"], create=True)
+    _check_key(existing, ekey, p)
+    names = {}
+    for k, v in values.items():
+        if not NAME_RE.match(k):
+            continue
+        v = str(v)
+        h = value_hash(v, hkey)
+        old = existing["names"].get(k)
+        names[k] = old if old and old["h"] == h else {"h": h, "len": len(v), "c": encrypt_value(v, ekey)}
+    _write_enc(root, names, extra, existing["salt"], ekey)
+
+
+def migrate_vault(root):
+    """Move a plaintext vault.json into vault.enc.json (needs openssl). Also when vault.enc.json already exists:
+    a vault.json written by hand later is merged in (its values win). The old file is kept as
+    vault.json.migrated-<time> inside .gatekeeper/ for one release; an empty one is just removed. A corrupt
+    vault.json is left alone and raises VaultCorrupt, so callers fail closed."""
+    legacy = os.path.join(vault_dir(root), VAULT_FILE)
+    if not os.path.exists(legacy) or not have_openssl():
+        return False
+    raw = _read_vault_raw(root)  # raises VaultCorrupt
+    enc = _read_vault_enc(root)  # raises VaultCorrupt
+    if raw or enc is None:
+        values = _decrypt_all(root, enc) if enc else {}
+        values.update({k: str(v) for k, v in raw.items() if NAME_RE.match(k)})
+        extra = dict((enc or {}).get("extra") or {})
+        extra.update({k: v for k, v in raw.items() if not NAME_RE.match(k)})
+        _store_enc(root, enc, values, extra)
+    if raw:
+        bak = "%s.migrated-%d" % (legacy, int(time.time()))
+        os.replace(legacy, bak)
+        os.chmod(bak, 0o600)
+    else:
+        os.remove(legacy)
+    return True
 
 
 def save_vault(root, data):
-    """Write the vault. Keys we don't manage (lowercase ones written by hand) are kept, and a vault that
-    can't be parsed is never overwritten: it's kept as vault.json.corrupt-<time> and saving stops."""
+    """Write the vault: DATA holds every UPPER_CASE name. Keys we don't manage (lowercase ones written by hand)
+    are kept, and a vault that can't be parsed or opened is never overwritten: it's kept as <file>.corrupt-<time>
+    and saving stops."""
+    d = ensure_vault_dir(root)
+    legacy = os.path.join(d, VAULT_FILE)
+    try:
+        migrate_vault(root)
+    except VaultCorrupt:
+        try:
+            _read_vault_raw(root)
+        except VaultCorrupt:
+            bak = _backup_corrupt(legacy)
+            raise VaultCorrupt("%s is not valid JSON, so nothing was saved. It was backed up to %s. Fix or "
+                               "restore it (python3 .gatekeeper/vault.py doctor), then try again." % (legacy, bak))
+        if not os.path.exists(_enc_path(root)):
+            raise
+    p = _enc_path(root)
+    if not os.path.exists(p) and not have_openssl():
+        return _save_vault_plain(root, data)
+    try:
+        existing = _read_vault_enc(root)
+    except VaultCorrupt:
+        bak = _backup_corrupt(p)
+        raise VaultCorrupt("%s is damaged, so nothing was saved. It was backed up to %s. Fix or restore it "
+                           "(python3 .gatekeeper/vault.py doctor), then try again." % (p, bak))
+    if existing and existing["names"]:
+        # DATA usually comes from load_vault(), which reads a vault it can't open as empty: saving that would
+        # drop every stored name. So the vault on disk must open completely before it's replaced.
+        try:
+            _decrypt_all(root, existing)
+        except VaultCorrupt:
+            bak = _backup_corrupt(p)
+            raise VaultCorrupt("%s can't be opened (damaged or changed by hand), so nothing was saved. It was "
+                               "backed up to %s. Restore it (python3 .gatekeeper/vault.py doctor), then try "
+                               "again." % (p, bak))
+    extra = dict((existing or {}).get("extra") or {})
+    extra.update({k: v for k, v in data.items() if not NAME_RE.match(k)})
+    _store_enc(root, existing, data, extra)
+
+
+def _save_vault_plain(root, data):
+    """Without openssl: the 2.5 plaintext vault.json (doctor warns)."""
     d = ensure_vault_dir(root)
     p = os.path.join(d, VAULT_FILE)
     try:
         existing = _read_vault_raw(root)
     except VaultCorrupt:
-        bak = "%s.corrupt-%d" % (p, int(time.time()))
-        shutil.copy2(p, bak)
-        os.chmod(bak, 0o600)
+        bak = _backup_corrupt(p)
         raise VaultCorrupt("%s is not valid JSON, so nothing was saved. It was backed up to %s. Fix or "
                            "restore it (python3 .gatekeeper/vault.py doctor), then try again." % (p, bak))
     merged = {k: v for k, v in existing.items() if not NAME_RE.match(k)}
@@ -1211,7 +1454,7 @@ CREDENTIAL_FILES = {"credentials.json", "credentials", "service-account.json", "
                     "client_secret.json", "client_secrets.json", "secrets.json", "secrets.yml", "secrets.yaml",
                     ".npmrc", ".pypirc", ".netrc", ".pgpass", ".my.cnf", ".git-credentials", "credentials.csv",
                     "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"}
-GATEKEEPER_PRIVATE = {"vault.json", "guard-rules.txt", "rules.txt", "config.json", "guard-allow.txt",
+GATEKEEPER_PRIVATE = {"vault.json", "vault.enc.json", "guard-rules.txt", "rules.txt", "config.json", "guard-allow.txt",
                       "guard-watch.txt", "guard.log", "last-reply.revealed.md"}
 
 
@@ -1248,7 +1491,7 @@ def is_protected_path(path, write=False):
 
 BASH_PROTECTED = re.compile(
     r"(?:^|[\s/'\"=<>|;&(])(?:\.env(?:\.(?!example|sample|template|dist|defaults)[\w.-]+)?|"
-    r"vault\.json|gatekeeper\.rules|guard-rules\.txt|[\w.-]+\.revealed(?:\.[\w]+)?|id_rsa|id_ed25519|[\w.-]+\.pem)(?=$|[\s'\";|&)<>])"
+    r"vault(?:\.enc)?\.json|gatekeeper\.rules|guard-rules\.txt|[\w.-]+\.revealed(?:\.[\w]+)?|id_rsa|id_ed25519|[\w.-]+\.pem)(?=$|[\s'\";|&)<>])"
 )
 BASH_ENV_DUMP = re.compile(r"(?:^|[;&|]\s*)(?:printenv|env)\s*(?:$|[;&|>])")
 
@@ -1532,11 +1775,15 @@ def cmd_doctor(root):
     print("  mode             : %s" % get_mode(root))
     print("  auto_send        : %s" % (load_config(root).get("auto_send") is not False))
     try:
-        _read_vault_raw(root)
-        vstate = "ok"
-    except VaultCorrupt:
-        vstate = "CORRUPT: not valid JSON. Messages are blocked until you fix or restore it (see vault.json.corrupt-*)"
-    print("  vault.json       : %s" % vstate)
+        vault_values(root)
+        vstate = ("ok, encrypted (%s)" % VAULT_ENC_FILE if os.path.exists(_enc_path(root)) else
+                  "ok, NOT encrypted (vault.json; needs openssl)")
+    except VaultCorrupt as e:
+        vstate = ("CORRUPT: %s. Messages are blocked until you fix or restore it (see *.corrupt-* backups)"
+                  % (str(e) if " " in str(e) else "not valid"))
+    except KeyError_ as e:
+        vstate = "LOCKED: %s. Restore the key file from a backup" % e
+    print("  vault            : %s" % vstate)
     kstate, kdetail = key_status()
     print("  master key       : %s" % ({"ok": "ok, ", "missing": "not made yet: ", "open": "WARNING: ",
                                           "error": "ERROR: "}[kstate] + kdetail))
@@ -2204,7 +2451,7 @@ def _token_hits_protected(tok, cwd, rendered, script_ok=False):
                for m in matches):
             return True
         base = tok.replace("\\", "/").rsplit("/", 1)[-1]
-        for probe in (".env", ".env.local", ".env.production", "vault.json", "last-reply.revealed.md",
+        for probe in (".env", ".env.local", ".env.production", "vault.json", "vault.enc.json", "last-reply.revealed.md",
                       "gatekeeper.rules", "id_rsa", "x.pem", "credentials.json"):
             if fnmatch.fnmatch(probe, base) and base not in ("*", "*.*"):
                 return True
@@ -2709,7 +2956,7 @@ def cmd_init(root):
                     "# A domain also covers its subdomains. Examples:\n"
                     "#   yourcompany.com\n#   *.staging.yourapp.in\n#   https://api.public-service.com\n"
                     "#   203.0.113.10\n#   10.0.0.0/8\n")
-    if not os.path.exists(os.path.join(d, VAULT_FILE)):
+    if not os.path.exists(os.path.join(d, VAULT_FILE)) and not os.path.exists(os.path.join(d, VAULT_ENC_FILE)):
         save_vault(root, {})
     print("Secrets vault ready in %s (vault.json is git-ignored)." % d)
     print("Store a secret from your own terminal:  python3 .gatekeeper/vault.py set SERVER_IP")
@@ -2868,7 +3115,7 @@ def cmd_rules(root, args):
     return 2
 
 
-STATUSLINE_SCRIPT = '#!/usr/bin/env python3\n"""Gatekeeper status line for Claude Code (installed by `vault.py statusline install`).\n\nShows whether Gatekeeper\'s secrets guard is on for the project Claude Code is working in, and how\nmany secrets are stored. It reads only Gatekeeper\'s settings and the NAMES in the vault, never values.\nIf you had a status line before, it runs first and Gatekeeper\'s part is added after it.\n"""\nimport json\nimport os\nimport subprocess\nimport sys\n\nHERE = os.path.dirname(os.path.abspath(__file__))\nSTATE = os.path.join(HERE, "gatekeeper-statusline.json")\nG, R, Y, D, X = "\\033[32m", "\\033[31m", "\\033[33m", "\\033[2m", "\\033[0m"\n\n\ndef find_root(start):\n    cur = os.path.abspath(start or os.getcwd())\n    while True:\n        if os.path.isdir(os.path.join(cur, ".gatekeeper")):\n            return cur\n        parent = os.path.dirname(cur)\n        if parent == cur:\n            return None\n        cur = parent\n\n\ndef load(path):\n    try:\n        with open(path) as f:\n            return json.load(f)\n    except FileNotFoundError:\n        return None\n    except (OSError, ValueError):\n        return "corrupt"\n\n\ndef plugin_enabled(project):\n    """False only when Gatekeeper is switched off in Claude Code\'s own settings."""\n    for path in (os.path.join(project or "", ".claude", "settings.local.json"),\n                 os.path.join(project or "", ".claude", "settings.json"),\n                 os.path.expanduser("~/.claude/settings.json")):\n        cfg = load(path)\n        if isinstance(cfg, dict):\n            for key, val in (cfg.get("enabledPlugins") or {}).items():\n                if key.startswith("gatekeeper@") and val is False:\n                    return False\n            if cfg.get("disableAllHooks") is True:\n                return False\n    return True\n\n\ndef gatekeeper_part(data):\n    ws = data.get("workspace") or {}\n    start = ws.get("current_dir") or data.get("cwd") or ws.get("project_dir")\n    root = find_root(start)\n    if not plugin_enabled(root or ws.get("project_dir") or start):\n        return R + "\\U0001F513 Gatekeeper OFF (plugin disabled)" + X\n    if not root:\n        return G + "\\U0001F512 Gatekeeper on" + X + D + " · not set up here" + X\n    cfg = load(os.path.join(root, ".gatekeeper", "config.json"))\n    if cfg == "corrupt":\n        return Y + "⚠ Gatekeeper on · settings damaged, run vault.py doctor" + X\n    cfg = cfg or {}\n    mode = cfg.get("mode") if cfg.get("mode") in ("ask", "auto", "manual", "off") else \\\n        ("off" if cfg.get("guard") is False else "ask")\n    if mode == "off":\n        return R + "\\U0001F513 Gatekeeper OFF" + X + D + " · /gatekeeper:enable" + X\n    vault = load(os.path.join(root, ".gatekeeper", "vault.json"))\n    if vault == "corrupt":\n        return Y + "⚠ Gatekeeper on · vault damaged, run vault.py doctor" + X\n    n = sum(1 for k in (vault or {}) if k[:1].isupper())\n    extra = "%d secret%s" % (n, "" if n == 1 else "s")\n    return G + "\\U0001F512 Gatekeeper ON" + X + D + " · " + extra + X\n\n\ndef main():\n    raw = sys.stdin.read()\n    try:\n        data = json.loads(raw) if raw.strip() else {}\n    except ValueError:\n        data = {}\n    parts = []\n    state = load(STATE)\n    prev = state.get("previous") if isinstance(state, dict) else None\n    if prev:\n        try:\n            out = subprocess.run(prev, shell=True, input=raw, capture_output=True, text=True, timeout=5).stdout\n            out = out.rstrip("\\n")\n            if out:\n                parts.append(out)\n        except (OSError, subprocess.SubprocessError):\n            pass\n    try:\n        mine = gatekeeper_part(data)\n    except Exception:  # noqa: BLE001 - a status line must never crash\n        mine = Y + "⚠ Gatekeeper status unknown" + X\n    if parts:\n        lines = parts[0].split("\\n")\n        lines[-1] = lines[-1] + D + "  │  " + X + mine\n        print("\\n".join(lines))\n    else:\n        print(mine)\n\n\nif __name__ == "__main__":\n    main()\n'
+STATUSLINE_SCRIPT = '#!/usr/bin/env python3\n"""Gatekeeper status line for Claude Code (installed by `vault.py statusline install`).\n\nShows whether Gatekeeper\'s secrets guard is on for the project Claude Code is working in, and how\nmany secrets are stored. It reads only Gatekeeper\'s settings and the NAMES in the vault, never values.\nIf you had a status line before, it runs first and Gatekeeper\'s part is added after it.\n"""\nimport json\nimport os\nimport subprocess\nimport sys\n\nHERE = os.path.dirname(os.path.abspath(__file__))\nSTATE = os.path.join(HERE, "gatekeeper-statusline.json")\nG, R, Y, D, X = "\\033[32m", "\\033[31m", "\\033[33m", "\\033[2m", "\\033[0m"\n\n\ndef find_root(start):\n    cur = os.path.abspath(start or os.getcwd())\n    while True:\n        if os.path.isdir(os.path.join(cur, ".gatekeeper")):\n            return cur\n        parent = os.path.dirname(cur)\n        if parent == cur:\n            return None\n        cur = parent\n\n\ndef load(path):\n    try:\n        with open(path) as f:\n            return json.load(f)\n    except FileNotFoundError:\n        return None\n    except (OSError, ValueError):\n        return "corrupt"\n\n\ndef plugin_enabled(project):\n    """False only when Gatekeeper is switched off in Claude Code\'s own settings."""\n    for path in (os.path.join(project or "", ".claude", "settings.local.json"),\n                 os.path.join(project or "", ".claude", "settings.json"),\n                 os.path.expanduser("~/.claude/settings.json")):\n        cfg = load(path)\n        if isinstance(cfg, dict):\n            for key, val in (cfg.get("enabledPlugins") or {}).items():\n                if key.startswith("gatekeeper@") and val is False:\n                    return False\n            if cfg.get("disableAllHooks") is True:\n                return False\n    return True\n\n\ndef gatekeeper_part(data):\n    ws = data.get("workspace") or {}\n    start = ws.get("current_dir") or data.get("cwd") or ws.get("project_dir")\n    root = find_root(start)\n    if not plugin_enabled(root or ws.get("project_dir") or start):\n        return R + "\\U0001F513 Gatekeeper OFF (plugin disabled)" + X\n    if not root:\n        return G + "\\U0001F512 Gatekeeper on" + X + D + " · not set up here" + X\n    cfg = load(os.path.join(root, ".gatekeeper", "config.json"))\n    if cfg == "corrupt":\n        return Y + "⚠ Gatekeeper on · settings damaged, run vault.py doctor" + X\n    cfg = cfg or {}\n    mode = cfg.get("mode") if cfg.get("mode") in ("ask", "auto", "manual", "off") else \\\n        ("off" if cfg.get("guard") is False else "ask")\n    if mode == "off":\n        return R + "\\U0001F513 Gatekeeper OFF" + X + D + " · /gatekeeper:enable" + X\n    vault = load(os.path.join(root, ".gatekeeper", "vault.enc.json"))\n    if isinstance(vault, dict):\n        vault = vault.get("names") if isinstance(vault.get("names"), dict) else "corrupt"\n    elif vault is None:\n        vault = load(os.path.join(root, ".gatekeeper", "vault.json"))\n    if vault == "corrupt":\n        return Y + "⚠ Gatekeeper on · vault damaged, run vault.py doctor" + X\n    n = sum(1 for k in (vault or {}) if k[:1].isupper())\n    extra = "%d secret%s" % (n, "" if n == 1 else "s")\n    return G + "\\U0001F512 Gatekeeper ON" + X + D + " · " + extra + X\n\n\ndef main():\n    raw = sys.stdin.read()\n    try:\n        data = json.loads(raw) if raw.strip() else {}\n    except ValueError:\n        data = {}\n    parts = []\n    state = load(STATE)\n    prev = state.get("previous") if isinstance(state, dict) else None\n    if prev:\n        try:\n            out = subprocess.run(prev, shell=True, input=raw, capture_output=True, text=True, timeout=5).stdout\n            out = out.rstrip("\\n")\n            if out:\n                parts.append(out)\n        except (OSError, subprocess.SubprocessError):\n            pass\n    try:\n        mine = gatekeeper_part(data)\n    except Exception:  # noqa: BLE001 - a status line must never crash\n        mine = Y + "⚠ Gatekeeper status unknown" + X\n    if parts:\n        lines = parts[0].split("\\n")\n        lines[-1] = lines[-1] + D + "  │  " + X + mine\n        print("\\n".join(lines))\n    else:\n        print(mine)\n\n\nif __name__ == "__main__":\n    main()\n'
 STATUSLINE_NAME = "gatekeeper-statusline.py"
 
 
