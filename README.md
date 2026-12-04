@@ -27,8 +27,33 @@ Gatekeeper removes those paths without changing how you work. You still paste lo
 | Claude turns protections off | possible | user-only: needs your terminal |
 | A script Claude writes opens `.env` | possible | blocked at OS level after `vault.py harden --sandbox` |
 
+## What's new in 2.6.0: the security patch
+
+Up to 2.5, a command or script Claude wrote could open `.gatekeeper/vault.json` and read every value in plain text. In 2.6.0 only Gatekeeper's own hooks can open the vault.
+
+| | 2.5 | 2.6.0 |
+|---|---|---|
+| Vault file | `vault.json`, plain text | `vault.enc.json`, AES-256 encrypted, with a keyed hash per value |
+| Encryption key | none | per-user key file in `~/.gatekeeper/keys/`, kept outside the project |
+| Helper calls Claude makes (`run`, `mask`, `status`, ...) | read the whole vault | get a one-time ticket with only the values that call needs, valid for 60 seconds |
+| A script Claude writes reads the vault | possible | locked project: blocked by the OS; otherwise it gets only encrypted bytes, unless the script also reads the key file (see [Limits](#limits-what-gatekeeper-does-not-protect)) |
+| `harden --sandbox` | broke `run`, `envset` and `render` | everything works in the sandbox; the key folder is hidden too, and commands can't run outside the sandbox |
+| Locking a project | run `harden --sandbox` yourself | one-click **Lock** pop-up on macOS |
+| Attempts to reach the vault | silently denied | denied, plus a notification and a "blocked today" count in `status` and the status line |
+| Vault can't be opened (damaged, changed by hand, wrong key) | read as empty, then overwritten on the next save | backed up, never overwritten; tool calls that carry content are denied |
+
+What changes for you:
+- **Upgrading:** an existing `vault.json` is converted on first use. A backup is kept as `vault.json.migrated-<time>` for one release.
+- **Locking:** to get the full OS-level protection, click **Lock** when Gatekeeper asks, or run `python3 .gatekeeper/vault.py harden --sandbox`.
+- **Writing helper calls:** they take their argument in single quotes (`run -- 'curl {{API_HOST}}'`). `$`, backticks and `$(...)` outside single quotes are refused.
+- **Permission prompts:** prompts for helper calls follow your own allow, ask and deny rules for the command Claude wrote.
+- **New:** `status` now shows how many secrets are stored, whether the project is locked, and how many attempts were blocked today.
+
+The full list of changes is in [CHANGELOG.md](CHANGELOG.md). Details are in [How the vault is protected](#how-the-vault-is-protected).
+
 ## Contents
 
+- [What's new in 2.6.0](#whats-new-in-260-the-security-patch)
 - [Install](#install)
 - [Quick start](#quick-start)
 - [How a blocked message works](#how-a-blocked-message-works)
