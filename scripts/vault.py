@@ -1962,18 +1962,9 @@ def cmd_doctor(root):
     print("  stored secrets   : %d%s" % (len(vault), (" (%d ordinary words, not blocked in messages: %s)"
                                                       % (len(weak), ", ".join(weak[:6]))) if weak else ""))
     print("  rendered files   : %d (hidden from Claude)" % len(rendered_files(root)))
-    hardened = sandboxed = key_hidden = no_escape = False
-    for sp in (os.path.join(root, ".claude", "settings.json"), os.path.join(root, ".claude", "settings.local.json")):
-        try:
-            with open(sp) as f:
-                hs = json.load(f)
-        except (OSError, ValueError):
-            continue
-        sb = hs.get("sandbox") or {}
-        hardened = hardened or any("/.gatekeeper/**" in r for r in (hs.get("permissions") or {}).get("deny", []))
-        sandboxed = sandboxed or bool(sb.get("enabled"))
-        key_hidden = key_hidden or "~/.gatekeeper/keys" in ((sb.get("filesystem") or {}).get("denyRead") or [])
-        no_escape = no_escape or sb.get("allowUnsandboxedCommands") is False
+    hs_ = hardening_state(root)
+    hardened, sandboxed, key_hidden, no_escape = (hs_["hardened"], hs_["sandboxed"], hs_["key_hidden"],
+                                                  hs_["no_escape"])
     state = "not set; run `vault.py harden --sandbox` for an OS-level backstop"
     if hardened:
         state = "deny rules set" + (", sandbox on" if sandboxed else ", sandbox off")
@@ -2492,6 +2483,13 @@ def hook_prompt():
 
 
 def _deny(reason):
+    if _CURRENT_TOOL is not None:
+        root, tool, ti = _CURRENT_TOOL
+        try:
+            if any(VAULT_TOUCH.search(x) for x in _strings_in(ti)):
+                alarm(root, tool, ti)
+        except Exception:  # noqa: BLE001 - the alarm must never turn a deny into a crash
+            pass
     _emit({"hookSpecificOutput": {
         "hookEventName": "PreToolUse",
         "permissionDecision": "deny",
@@ -2504,7 +2502,7 @@ USER_ONLY_CLI = {"reveal", "last", "remove", "rules", "allow", "unallow", "prote
                  "autoreveal", "disable", "watch", "unwatch", "harden", "statusline", "unmask"}
 AGENT_VAULT_CMDS = {"run", "render", "import", "envset", "mask", "scan", "list", "init", "doctor", "status",
                     "version", "help", "enable", "-h", "--help"}
-USER_ONLY_CMDS = USER_ONLY_CLI | {"set"}
+USER_ONLY_CMDS = USER_ONLY_CLI | {"set", "_lockprompt"}
 SEGMENT_SPLIT = re.compile(r"\|\||&&|[;|&\n]")
 CMD_PREFIXES = {"env", "command", "exec", "nice", "nohup", "time", "sudo", "doas", "stdbuf", "timeout", "ionice",
                 "caffeinate", "noglob"}
@@ -3023,6 +3021,8 @@ def hook_tool():
     root = project_root(data.get("cwd"))
     cwd = data.get("cwd") or root
     tool = data.get("tool_name") or ""
+    global _CURRENT_TOOL
+    _CURRENT_TOOL = (root, tool, data.get("tool_input") or {})
     gc_tickets(root)
     if get_mode(root) == "off":
         if tool == "Bash":
@@ -3152,6 +3152,8 @@ def hook_session():
                       "user runs /gatekeeper or the guard first catches a credential. Run `%s init` only if you "
                       "need run/render before that." % script)
     ctx = "Gatekeeper: " + guard
+    if mode != "off":
+        maybe_offer_lock(root)
     _emit({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ctx}})
     return 0
 
@@ -3184,7 +3186,9 @@ def cmd_init(root):
                     "#   203.0.113.10\n#   10.0.0.0/8\n")
     if not os.path.exists(os.path.join(d, VAULT_FILE)) and not os.path.exists(os.path.join(d, VAULT_ENC_FILE)):
         save_vault(root, {})
-    print("Secrets vault ready in %s (vault.json is git-ignored)." % d)
+    print("Secrets vault ready in %s (the vault is git-ignored)." % d)
+    if maybe_offer_lock(root):
+        print("A pop-up asks whether to lock Gatekeeper's files at the system level (Claude Code's sandbox).")
     print("Store a secret from your own terminal:  python3 .gatekeeper/vault.py set SERVER_IP")
     return 0
 
@@ -3342,7 +3346,7 @@ def cmd_rules(root, args):
     return 2
 
 
-STATUSLINE_SCRIPT = '#!/usr/bin/env python3\n"""Gatekeeper status line for Claude Code (installed by `vault.py statusline install`).\n\nShows whether Gatekeeper\'s secrets guard is on for the project Claude Code is working in, and how\nmany secrets are stored. It reads only Gatekeeper\'s settings and the NAMES in the vault, never values.\nIf you had a status line before, it runs first and Gatekeeper\'s part is added after it.\n"""\nimport json\nimport os\nimport subprocess\nimport sys\n\nHERE = os.path.dirname(os.path.abspath(__file__))\nSTATE = os.path.join(HERE, "gatekeeper-statusline.json")\nG, R, Y, D, X = "\\033[32m", "\\033[31m", "\\033[33m", "\\033[2m", "\\033[0m"\n\n\ndef find_root(start):\n    cur = os.path.abspath(start or os.getcwd())\n    while True:\n        if os.path.isdir(os.path.join(cur, ".gatekeeper")):\n            return cur\n        parent = os.path.dirname(cur)\n        if parent == cur:\n            return None\n        cur = parent\n\n\ndef load(path):\n    try:\n        with open(path) as f:\n            return json.load(f)\n    except FileNotFoundError:\n        return None\n    except (OSError, ValueError):\n        return "corrupt"\n\n\ndef plugin_enabled(project):\n    """False only when Gatekeeper is switched off in Claude Code\'s own settings."""\n    for path in (os.path.join(project or "", ".claude", "settings.local.json"),\n                 os.path.join(project or "", ".claude", "settings.json"),\n                 os.path.expanduser("~/.claude/settings.json")):\n        cfg = load(path)\n        if isinstance(cfg, dict):\n            for key, val in (cfg.get("enabledPlugins") or {}).items():\n                if key.startswith("gatekeeper@") and val is False:\n                    return False\n            if cfg.get("disableAllHooks") is True:\n                return False\n    return True\n\n\ndef gatekeeper_part(data):\n    ws = data.get("workspace") or {}\n    start = ws.get("current_dir") or data.get("cwd") or ws.get("project_dir")\n    root = find_root(start)\n    if not plugin_enabled(root or ws.get("project_dir") or start):\n        return R + "\\U0001F513 Gatekeeper OFF (plugin disabled)" + X\n    if not root:\n        return G + "\\U0001F512 Gatekeeper on" + X + D + " · not set up here" + X\n    cfg = load(os.path.join(root, ".gatekeeper", "config.json"))\n    if cfg == "corrupt":\n        return Y + "⚠ Gatekeeper on · settings damaged, run vault.py doctor" + X\n    cfg = cfg or {}\n    mode = cfg.get("mode") if cfg.get("mode") in ("ask", "auto", "manual", "off") else \\\n        ("off" if cfg.get("guard") is False else "ask")\n    if mode == "off":\n        return R + "\\U0001F513 Gatekeeper OFF" + X + D + " · /gatekeeper:enable" + X\n    vault = load(os.path.join(root, ".gatekeeper", "vault.enc.json"))\n    if isinstance(vault, dict):\n        vault = vault.get("names") if isinstance(vault.get("names"), dict) else "corrupt"\n    elif vault is None:\n        vault = load(os.path.join(root, ".gatekeeper", "vault.json"))\n    if vault == "corrupt":\n        return Y + "⚠ Gatekeeper on · vault damaged, run vault.py doctor" + X\n    n = sum(1 for k in (vault or {}) if k[:1].isupper())\n    extra = "%d secret%s" % (n, "" if n == 1 else "s")\n    return G + "\\U0001F512 Gatekeeper ON" + X + D + " · " + extra + X\n\n\ndef main():\n    raw = sys.stdin.read()\n    try:\n        data = json.loads(raw) if raw.strip() else {}\n    except ValueError:\n        data = {}\n    parts = []\n    state = load(STATE)\n    prev = state.get("previous") if isinstance(state, dict) else None\n    if prev:\n        try:\n            out = subprocess.run(prev, shell=True, input=raw, capture_output=True, text=True, timeout=5).stdout\n            out = out.rstrip("\\n")\n            if out:\n                parts.append(out)\n        except (OSError, subprocess.SubprocessError):\n            pass\n    try:\n        mine = gatekeeper_part(data)\n    except Exception:  # noqa: BLE001 - a status line must never crash\n        mine = Y + "⚠ Gatekeeper status unknown" + X\n    if parts:\n        lines = parts[0].split("\\n")\n        lines[-1] = lines[-1] + D + "  │  " + X + mine\n        print("\\n".join(lines))\n    else:\n        print(mine)\n\n\nif __name__ == "__main__":\n    main()\n'
+STATUSLINE_SCRIPT = '#!/usr/bin/env python3\n"""Gatekeeper status line for Claude Code (installed by `vault.py statusline install`).\n\nShows whether Gatekeeper\'s secrets guard is on for the project Claude Code is working in, and how\nmany secrets are stored. It reads only Gatekeeper\'s settings and the NAMES in the vault, never values.\nIf you had a status line before, it runs first and Gatekeeper\'s part is added after it.\n"""\nimport json\nimport os\nimport subprocess\nimport sys\nimport time\n\nHERE = os.path.dirname(os.path.abspath(__file__))\nSTATE = os.path.join(HERE, "gatekeeper-statusline.json")\nG, R, Y, D, X = "\\033[32m", "\\033[31m", "\\033[33m", "\\033[2m", "\\033[0m"\n\n\ndef find_root(start):\n    cur = os.path.abspath(start or os.getcwd())\n    while True:\n        if os.path.isdir(os.path.join(cur, ".gatekeeper")):\n            return cur\n        parent = os.path.dirname(cur)\n        if parent == cur:\n            return None\n        cur = parent\n\n\ndef load(path):\n    try:\n        with open(path) as f:\n            return json.load(f)\n    except FileNotFoundError:\n        return None\n    except (OSError, ValueError):\n        return "corrupt"\n\n\ndef plugin_enabled(project):\n    """False only when Gatekeeper is switched off in Claude Code\'s own settings."""\n    for path in (os.path.join(project or "", ".claude", "settings.local.json"),\n                 os.path.join(project or "", ".claude", "settings.json"),\n                 os.path.expanduser("~/.claude/settings.json")):\n        cfg = load(path)\n        if isinstance(cfg, dict):\n            for key, val in (cfg.get("enabledPlugins") or {}).items():\n                if key.startswith("gatekeeper@") and val is False:\n                    return False\n            if cfg.get("disableAllHooks") is True:\n                return False\n    return True\n\n\ndef gatekeeper_part(data):\n    ws = data.get("workspace") or {}\n    start = ws.get("current_dir") or data.get("cwd") or ws.get("project_dir")\n    root = find_root(start)\n    if not plugin_enabled(root or ws.get("project_dir") or start):\n        return R + "\\U0001F513 Gatekeeper OFF (plugin disabled)" + X\n    if not root:\n        return G + "\\U0001F512 Gatekeeper on" + X + D + " · not set up here" + X\n    cfg = load(os.path.join(root, ".gatekeeper", "config.json"))\n    if cfg == "corrupt":\n        return Y + "⚠ Gatekeeper on · settings damaged, run vault.py doctor" + X\n    cfg = cfg or {}\n    mode = cfg.get("mode") if cfg.get("mode") in ("ask", "auto", "manual", "off") else \\\n        ("off" if cfg.get("guard") is False else "ask")\n    if mode == "off":\n        return R + "\\U0001F513 Gatekeeper OFF" + X + D + " · /gatekeeper:enable" + X\n    vault = load(os.path.join(root, ".gatekeeper", "vault.enc.json"))\n    if isinstance(vault, dict):\n        vault = vault.get("names") if isinstance(vault.get("names"), dict) else "corrupt"\n    elif vault is None:\n        vault = load(os.path.join(root, ".gatekeeper", "vault.json"))\n    if vault == "corrupt":\n        return Y + "⚠ Gatekeeper on · vault damaged, run vault.py doctor" + X\n    n = sum(1 for k in (vault or {}) if k[:1].isupper())\n    extra = "%d secret%s" % (n, "" if n == 1 else "s")\n    b = cfg.get("blocked") if isinstance(cfg.get("blocked"), dict) else {}\n    if b.get("day") == time.strftime("%Y-%m-%d") and int(b.get("count") or 0) > 0:\n        extra += " · %d blocked" % int(b["count"])\n    return G + "\\U0001F512 Gatekeeper ON" + X + D + " · " + extra + X\n\n\ndef main():\n    raw = sys.stdin.read()\n    try:\n        data = json.loads(raw) if raw.strip() else {}\n    except ValueError:\n        data = {}\n    parts = []\n    state = load(STATE)\n    prev = state.get("previous") if isinstance(state, dict) else None\n    if prev:\n        try:\n            out = subprocess.run(prev, shell=True, input=raw, capture_output=True, text=True, timeout=5).stdout\n            out = out.rstrip("\\n")\n            if out:\n                parts.append(out)\n        except (OSError, subprocess.SubprocessError):\n            pass\n    try:\n        mine = gatekeeper_part(data)\n    except Exception:  # noqa: BLE001 - a status line must never crash\n        mine = Y + "⚠ Gatekeeper status unknown" + X\n    if parts:\n        lines = parts[0].split("\\n")\n        lines[-1] = lines[-1] + D + "  │  " + X + mine\n        print("\\n".join(lines))\n    else:\n        print(mine)\n\n\nif __name__ == "__main__":\n    main()\n'
 STATUSLINE_NAME = "gatekeeper-statusline.py"
 
 
@@ -3876,7 +3880,7 @@ def issue_ticket(root, sub, hargs, cwd, config):
         "ctx": {"allow": sorted(load_allowlist(root)), "watch": list(load_watchlist(root)),
                 "protect": get_protect(root), "rules": [list(r) for r in load_rules(root)],
                 "rendered": sorted(rendered_files(root)), "mode": get_mode(root),
-                "disable_ok": bool(config.get("disable_requested")),
+                "disable_ok": bool(config.get("disable_requested")), "blocked": blocked_today(root),
                 "protect_table": _protect_table(root) if sub == "status" else ""},
     }
     d = _private_dir(ticket_dir(), 1 if os.environ.get("GATEKEEPER_TICKET_DIR") else 2)
@@ -4217,6 +4221,129 @@ def _shell_expands(cmd, only_substitution=False):
     return False
 
 
+# ---------------------------------------------------------------- lock pop-up and alarm
+
+def hardening_state(root):
+    """What `harden` has set in this project's Claude Code settings (shared and local)."""
+    st = {"hardened": False, "sandboxed": False, "key_hidden": False, "no_escape": False}
+    for sp in (os.path.join(root, ".claude", "settings.json"), os.path.join(root, ".claude", "settings.local.json")):
+        try:
+            with open(sp) as f:
+                hs = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(hs, dict):
+            continue
+        sb = hs.get("sandbox") or {}
+        st["hardened"] |= any("/.gatekeeper/**" in r for r in (hs.get("permissions") or {}).get("deny", []))
+        st["sandboxed"] |= bool(sb.get("enabled"))
+        st["key_hidden"] |= "~/.gatekeeper/keys" in ((sb.get("filesystem") or {}).get("denyRead") or [])
+        st["no_escape"] |= sb.get("allowUnsandboxedCommands") is False
+    return st
+
+
+def fully_locked(root):
+    return all(hardening_state(root).values())
+
+
+def _osa_quote(x):
+    return '"' + x.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def notify(title, text):
+    """A macOS notification, in the background (never blocks a hook). Nothing elsewhere or without a GUI."""
+    if sys.platform != "darwin" or not _gui_available():
+        return
+    try:
+        subprocess.Popen(["osascript", "-e", "display notification %s with title %s"
+                          % (_osa_quote(text), _osa_quote(title))],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except OSError:
+        pass
+
+
+def maybe_offer_lock(root):
+    """Once per project, when it isn't locked down yet: ask the user (macOS dialog, in the background) whether
+    to lock Gatekeeper's files at the system level. Only the user's click does anything."""
+    if sys.platform != "darwin" or not _gui_available() or not os.path.isdir(vault_dir(root)):
+        return False
+    if fully_locked(root):
+        return False
+    cfg = load_config(root)
+    if cfg.get("lock_declined") or time.time() - float(cfg.get("lock_offered_at") or 0) < 600:
+        return False
+    _set_config_key(root, "lock_offered_at", time.time())
+    try:
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), "_lockprompt", root],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except OSError:
+        return False
+    return True
+
+
+LOCK_TEXT = ("Lock Gatekeeper's files at the system level?\n\nClaude Code's sandbox will keep every command Claude "
+             "runs (and any script it writes) away from the vault and its key. Gatekeeper's own helper keeps "
+             "working. This adds rules to .claude/settings.json in %s; restart Claude Code afterwards.")
+
+
+def lock_prompt(root):
+    """The dialog itself (runs detached from the hook)."""
+    script = ('display dialog %s with title "Gatekeeper" buttons {"Not now", "Lock"} default button "Lock" '
+              'giving up after 600' % _osa_quote(LOCK_TEXT % os.path.basename(root.rstrip("/")) ))
+    try:
+        out = subprocess.run(["osascript", "-e", script], capture_output=True, timeout=660)
+    except (OSError, subprocess.SubprocessError):
+        return 1
+    answer = out.stdout.decode("utf-8", "replace")
+    if "gave up:true" in answer:
+        _set_config_key(root, "lock_offered_at", None)
+        return 0
+    if "button returned:Lock" in answer:
+        with open(os.devnull, "w") as quiet:
+            old, sys.stdout = sys.stdout, quiet
+            try:
+                rc = cmd_harden(root, ["--sandbox"])
+            finally:
+                sys.stdout = old
+        guard_log(root, "locked", how="pop-up")
+        notify("Gatekeeper", "Locked. Restart Claude Code to apply." if rc == 0 else
+               "Couldn't lock: run `python3 .gatekeeper/vault.py harden --sandbox` in your terminal.")
+        return rc
+    _set_config_key(root, "lock_declined", True)  # "Not now", or the dialog was closed: ask once only
+    return 0
+
+
+VAULT_TOUCH = re.compile(r"\.gatekeeper|vault(?:\.enc)?\.json|gatekeeper-\d+|GK_TICKET|GATEKEEPER_|"
+                         r"dump-keychain|find-(?:generic|internet)-password|secret-tool", re.I)
+_CURRENT_TOOL = None
+
+
+def blocked_today(root):
+    b = load_config(root).get("blocked") or {}
+    return int(b.get("count") or 0) if isinstance(b, dict) and b.get("day") == time.strftime("%Y-%m-%d") else 0
+
+
+def alarm(root, tool, ti):
+    """Claude's tool call tried to reach the vault, the key or a ticket and was denied: tell the user."""
+    cmd = (ti or {}).get("command") if tool == "Bash" else None
+    if cmd is not None:
+        raw = _strip_prefixes(_raw_tokens(cmd.strip().split("\n", 1)[0])) or ["?"]
+        h = _helper_call(raw)
+        if h and h[0] not in ("reveal", "last"):
+            return False  # the documented helper, refused with advice: not an attempt on the vault
+        what = os.path.basename(raw[0])[:40]
+    else:
+        what = tool[:60]
+    n = blocked_today(root) + 1
+    _set_config_key(root, "blocked", {"day": time.strftime("%Y-%m-%d"), "count": n})
+    guard_log(root, "blocked", tool=tool[:60], cmd=what)
+    notify("Gatekeeper blocked Claude", "%s tried to reach the vault (%s). Blocked %d time%s today."
+           % (tool[:40], what, n, "" if n == 1 else "s"))
+    return True
+
+
 def run_hook(cmd):
     """Run a hook and FAIL CLOSED. Claude Code treats a crash (any exit code but 0 or 2) as a non-blocking
     error and carries on, which would send a blocked message or allow a tool call. So any error blocks the
@@ -4309,6 +4436,8 @@ def _main_cli_inner(cmd, rest):
                   "terminal. Run it there yourself (or send #guard-disable / #guard-allow / #guard-protect in "
                   "Claude Code)." % cmd, file=sys.stderr)
             return 4
+    if cmd == "_lockprompt" and len(rest) == 1 and os.path.isdir(os.path.join(rest[0], VAULT_DIR)):
+        return lock_prompt(os.path.abspath(rest[0]))
     if cmd == "init":
         return cmd_init(root)
     if cmd == "mode":
@@ -4365,6 +4494,8 @@ def _main_cli_inner(cmd, rest):
         print(_protect_table(root))
         allow = sorted(load_allowlist(root))
         print("Allowed (never gatekept): %s" % (", ".join(allow) if allow else "(none)"))
+        n = _TICKET["ctx"].get("blocked", 0) if _TICKET is not None else blocked_today(root)
+        print("Blocked attempts on the vault today: %d%s" % (n, " (see .gatekeeper/guard.log)" if n else ""))
         return 0
     if cmd == "allow":
         if not rest:

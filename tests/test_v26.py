@@ -602,5 +602,104 @@ class HardenAndDenials(Base):
             self.assertIsNone(self.tool("Bash", {"command": ok}), ok)
 
 
+@unittest.skipUnless(sys.platform == "darwin", "macOS dialogs")
+class LockAndAlarm(Base):
+    def setUp(self):
+        super().setUp()
+        self.bin = tempfile.mkdtemp(prefix="gk26-osa-")
+        self.osa_log = os.path.join(self.bin, "osa.log")
+        with open(os.path.join(self.bin, "osascript"), "w") as f:
+            f.write('#!/bin/sh\nprintf "%%s\\n" "$*" >> %s\ncase "$*" in *"display dialog"*) '
+                    'echo "button returned:$FAKE_ANSWER";; esac\n' % self.osa_log)
+        os.chmod(os.path.join(self.bin, "osascript"), 0o755)
+        gui = dict(self.user_env, PATH=self.bin + os.pathsep + self.user_env.get("PATH", ""))
+        for k in ("GATEKEEPER_NO_DIALOG", "SSH_CONNECTION", "CI"):
+            gui.pop(k, None)
+        self.gui_env = gui
+
+    def osa(self):
+        return open(self.osa_log).read() if os.path.exists(self.osa_log) else ""
+
+    def wait_for(self, cond, secs=15):
+        end = time.time() + secs
+        while time.time() < end:
+            if cond():
+                return True
+            time.sleep(0.1)
+        return False
+
+    def session(self, answer):
+        env = dict(self.gui_env, FAKE_ANSWER=answer)
+        return self.hook("hook-session", {"source": "startup"}, env=env)
+
+    def test_lock_button_hardens_the_project(self):
+        self.session("Lock")
+        sp = os.path.join(self.proj, ".claude", "settings.json")
+        self.assertTrue(self.wait_for(lambda: os.path.exists(sp)), self.osa())
+        self.assertTrue(self.wait_for(lambda: "Locked" in self.osa()))
+        cfg = json.load(open(sp))
+        self.assertIs(cfg["sandbox"]["allowUnsandboxedCommands"], False)
+        self.assertIn("~/.gatekeeper/keys", cfg["sandbox"]["filesystem"]["denyRead"])
+        self.assertIn("Lock Gatekeeper", self.osa())
+        before = self.osa().count("display dialog")
+        self.session("Lock")
+        time.sleep(1)
+        self.assertEqual(self.osa().count("display dialog"), before)  # locked: never asked again
+
+    def test_not_now_is_remembered(self):
+        self.session("Not now")
+        self.assertTrue(self.wait_for(lambda: "display dialog" in self.osa()))
+        cfgp = os.path.join(self.proj, ".gatekeeper", "config.json")
+        self.assertTrue(self.wait_for(lambda: json.load(open(cfgp)).get("lock_declined") is True))
+        self.session("Lock")
+        time.sleep(1)
+        self.assertEqual(self.osa().count("display dialog"), 1)
+        self.assertFalse(os.path.exists(os.path.join(self.proj, ".claude", "settings.json")))
+
+    def test_no_dialog_in_tests_or_for_claude(self):
+        self.hook("hook-session", {"source": "startup"}, env=dict(self.gui_env, GATEKEEPER_NO_DIALOG="1"))
+        time.sleep(1)
+        self.assertEqual(self.osa(), "")
+        self.assertEqual(self.tool("Bash", {"command": "python3 .gatekeeper/vault.py _lockprompt ."}), "deny")
+
+    def bash_as_gui(self, cmd):
+        r = self.hook("hook-tool", {"tool_name": "Bash", "tool_input": {"command": cmd}}, env=self.gui_env)
+        return r and r["hookSpecificOutput"]["permissionDecision"]
+
+    def test_alarm_on_blocked_vault_access(self):
+        self.assertEqual(self.cli(["set", "TOKEN"], stdin=pw("tk_", "A1b2C3d4e5"))[0], 0)
+        self.assertEqual(self.bash_as_gui("cat .gatekeeper/vault.enc.json"), "deny")
+        self.assertEqual(self.bash_as_gui("python3 -c 'open(\"/tmp/gatekeeper-%d/tickets/x\")'" % os.getuid()),
+                         "deny")
+        self.assertTrue(self.wait_for(lambda: self.osa().count("display notification") >= 2), self.osa())
+        self.assertIn("Blocked 2 times today", self.osa())
+        cfg = json.load(open(os.path.join(self.proj, ".gatekeeper", "config.json")))
+        self.assertEqual(cfg["blocked"]["count"], 2)
+        log = open(os.path.join(self.proj, ".gatekeeper", "guard.log")).read()
+        self.assertIn('"event": "blocked"', log)
+        self.assertIn('"cmd": "cat"', log)
+        self.assertNotIn("A1b2C3d4e5", log + self.osa())
+        # Not alarms: a secret file that isn't the vault, and the helper refused with advice.
+        self.assertEqual(self.bash_as_gui("cat .env"), "deny")
+        self.assertEqual(self.bash_as_gui("python3 .gatekeeper/vault.py remove TOKEN"), "deny")
+        cfg = json.load(open(os.path.join(self.proj, ".gatekeeper", "config.json")))
+        self.assertEqual(cfg["blocked"]["count"], 2)
+        rc, out, _ = self.cli(["status"])
+        self.assertIn("Blocked attempts on the vault today: 2", out)
+
+    def test_status_line_shows_blocked(self):
+        gk = load_module()
+        script = os.path.join(self.home, "sl.py")
+        with open(script, "w") as f:
+            f.write(gk.STATUSLINE_SCRIPT)
+        run = lambda: subprocess.run([sys.executable, script], input=json.dumps({"cwd": self.proj}),
+                                     capture_output=True, text=True, env=self.user_env).stdout
+        self.cli(["set", "TOKEN"], stdin=pw("tk_", "A1b2C3d4e5"))
+        self.assertIn("1 secret", run())
+        self.assertNotIn("blocked", run())
+        self.tool("Bash", {"command": "cat .gatekeeper/vault.enc.json"})
+        self.assertIn("1 secret · 1 blocked", run())
+
+
 if __name__ == "__main__":
     unittest.main()
